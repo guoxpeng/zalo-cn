@@ -29,3 +29,14 @@ work/auto_patch_state.json
 work/watchdog.log
 work/_zalo_*.txt
 work/_ze.txt
+
+# 历史 asar / 运行日志 / 临时产物（不入库）
+work/*.asar
+work/*.log
+work/translate_patch_tmp/
+vector_ref/
+
+# installer 内嵌工程中不需要的部分（node_modules 由 CI 不需要，翻译兜底脚本用 embed 源码即可）
+pc/installer/files/bing/node_modules/
+pc/installer/Zalocn-PC-Installer.exe
+pc/installer/files/*.log

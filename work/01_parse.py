@@ -33,6 +33,15 @@ def js_unescape(s):
                     continue
                 except ValueError:
                     pass
+            if n == "x":
+                # 26.11.20 起词库把 Latin-1 区字符写成 \xNN（à/ê/ô 等），
+                # 不处理会留下字面量 xe0，导致原文损坏、翻译错乱。
+                try:
+                    out.append(chr(int(s[i + 2:i + 4], 16)))
+                    i += 4
+                    continue
+                except ValueError:
+                    pass
             if n in mp:
                 out.append(mp[n]); i += 2; continue
             out.append(n); i += 2; continue

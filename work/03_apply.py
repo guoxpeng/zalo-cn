@@ -43,6 +43,9 @@ print("lang-vi chunk:", CHUNK_FILE)
 print("inline files from inline.json:", len(INLINE_FILES))
 
 LABEL_SRC = 'text:"Tiếng Việt"'
+# 26.11.20 起 Zalo 把语言菜单标签写成 JS unicode 转义（Ti\u1ebfng Vi\u1ec7t），
+# 原样的 UTF-8 字面量不再出现，两种写法都要换。
+LABEL_SRC_ESC = 'text:"Ti\\u1ebfng Vi\\u1ec7t"'
 LABEL_DST = 'text:"中文"'
 
 FLAT = re.compile(r"\{[^{}]*\}")
@@ -59,6 +62,11 @@ def js_unescape(s):
             if n == "u":
                 try:
                     out.append(chr(int(s[i + 2:i + 6], 16))); i += 6; continue
+                except ValueError:
+                    pass
+            if n == "x":
+                try:
+                    out.append(chr(int(s[i + 2:i + 4], 16))); i += 4; continue
                 except ValueError:
                     pass
             out.append(mp.get(n, n)); i += 2; continue
@@ -154,9 +162,9 @@ def main():
                     continue
                 p = os.path.join(dp, fn)
                 s = open(p, encoding="utf-8").read()
-                n = s.count(LABEL_SRC)
+                n = s.count(LABEL_SRC) + s.count(LABEL_SRC_ESC)
                 if n:
-                    s = s.replace(LABEL_SRC, LABEL_DST)
+                    s = s.replace(LABEL_SRC, LABEL_DST).replace(LABEL_SRC_ESC, LABEL_DST)
                     open(p, "w", encoding="utf-8", newline="").write(s)
                     rel = os.path.relpath(p, BUILD).replace("\\", "/")
                     label_hits.append((rel, n))

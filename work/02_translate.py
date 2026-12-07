@@ -359,6 +359,15 @@ def main():
             return c["zh"]
         return None
 
+    # 机翻常见误译：pin=ghim 被译成电子「引脚」、OA 被译成「办公自动化」等
+    POST_FIX = [("引脚", "置顶"), ("办公自动化", "官方账号"), ("虚拟NG在线", "VNG Online")]
+    def post_fix(s):
+        if not s:
+            return s
+        for a, b in POST_FIX:
+            s = s.replace(a, b)
+        return s
+
     # ---- dict result ----
     zh_dict = {}
     miss = 0
@@ -369,7 +378,10 @@ def main():
             zh_dict[k] = v
             kept += 1
             continue
-        zh = mvi.get(v)
+        # overrides 优先级最高（早先只在种子未命中时才生效，导致人工修正被种子词库盖掉）
+        zh = ov.get(v)
+        if zh is None:
+            zh = mvi.get(v)
         e = en.get(k, "")
         if zh is None and e and should_translate(e):
             zh = men.get(e)
@@ -382,6 +394,9 @@ def main():
             zh_dict[k] = v
         else:
             zh_dict[k] = zh
+
+    for k in list(zh_dict):
+        zh_dict[k] = post_fix(zh_dict[k])
 
     # ---- inline text map ----
     zh_text = {}
@@ -397,6 +412,8 @@ def main():
         zh_text[v] = zh
 
     print("dict: translated/kept", len(zh_dict) - miss, "untranslated-kept", miss)
+    for k in list(zh_text):
+        zh_text[k] = post_fix(zh_text[k])
     print("inline map size:", len(zh_text), "| inline missing:", miss_inline)
     json.dump(zh_dict, open(os.path.join(WORK, "zh_dict.json"), "w", encoding="utf-8"),
               ensure_ascii=False, indent=0)

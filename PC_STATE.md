@@ -159,4 +159,47 @@ ZALOPC_WAIT_IDLE=0 python auto_patch.py   # Zalo 运行时不等退出，只生�
 | 2026-09-11 | 修复 02 两处引擎 bug（zh:null 重试、英文侧离线兜底）→ 6279/6279 全汉化；overrides 补 3 条图标占位词条；04 重验证通过；源码推送至 guoxpeng/zalo-cn 分支 pc-zh |
 | 2026-09-27 | Zalo 自动更新至 26.9.10，词库增至 6309 条、内联 1238 组，全量重跑流水线；新增 `05_force_promo_zh.py` 强制 zCloud 推广弹窗走本地中文（绕服务端远端覆盖）；修正 Profile 误译为「个人资料」；打包替换安装验证；文档更新并推送 pc-zh |
 | 2026-09-27 | Zalo 自动更新至 26.9.10 覆盖汉化。按 §四 重打：解包新版、更新 03/05 哈希常量、01→02（仅 26 条新词条）→03→05→04，6309/6309 全汉化、1238 组内嵌双语、65 原生文件校验一致；替换安装后修正 `STR_ACCOUNT_MENU`（轮廓→个人资料）；新增 `05_force_promo_zh.py` 解决 zCloud 推广弹窗被服务端远端配置覆盖仍显示越南语的问题（4 文件 12 处 getter 去除远端取值）；成品 `work/dist_v2/app_zh.asar` |
+| 2026-11-26 | **适配 26.11.20 + 自动方案加固**：26.11.20 开启 Electron fuse `EnableEmbeddedAsarIntegrityValidation`，重打包 asar 会 `FATAL: Integrity check failed`，改由 `ensure_asar_integrity_off()` 关闭该 fuse（保留 OnlyLoadAppFromAsar，备份 `Zalo.exe.orig`）；词库把拉丁字符写成 `\xNN`、语言标签写成 `Ti\u1ebfng Vi\u1ec7t`，01/03 补齐两种转义解析。翻译注入升 v1.0.10：bilibili 提示词按官方要求放 user 消息 + `enable_thinking=false`，MyMemory 优先兜底，并修复 CSP 漏放行 MyMemory 导致的「翻译失败」。auto_patch 加固：安装前强制关 fuse（原来只定义未调用，新版必崩）、装完 20s 启动冒烟失败自动回滚、标记串增加转义变体 + sha1 兜底防重复重打、`start_zalo` 用对应版本 exe、恢复 `ZALOPC_INSTALL_ROOT` 覆盖。另修复开机守护根因：`.vbs` 被 Notepad++ 抢了关联（HKCU `Software\Classes\.vbs`），已改回 `VBSFile`，`watchdog.log` 每 10 分钟正常 tick |
 | 2026-11-17 | **诊断「汉化未生效」**：Zalo 已自动更新至 26.11.12（经 26.10.20），汉化包仍在 26.9.10 目录，运行的是新版原版 asar。**适配 26.11.12**：脚本全面去硬编码（03 chunk/inline 动态探测、04 版本自动探测、05 内容特征扫描），全量重打 6475/6475 全汉化、1267 处内嵌替换、70 原生文件字节一致、推广弹窗 12 处修正；替换安装成功（8 进程正常）。**新增自动方案**：`auto_patch.py` 检测/重打/替换引擎 + `watch_zh.vbs` 开机守护 + Startup 自启项，更新后自动重打无需人工。踩坑记录：raw 旧 chunk 致 01 断言失败、shutil.rmtree 触发 safe-delete 闸、原生文件 65→70、启动必须走 explorer.exe |
+
+---
+
+## 📌 2026-11-27 · 用户反馈「PC 不能自动翻译」→ 定位 + 修 + 换打包方式 ✅
+
+**现象**：用户报手机端与 PC 端都不能自动翻译。检查后发现 asar 汉化与注入都在（中=10/越=0、index.html 与 compact-app.html 都有 script 标签、CSP 已放行三接口），但译文不出现。
+
+**接口实测（本机 IP）**：
+- MyMemory：当日免费额度用尽，200 返回 `MYMEMORY WARNING: ...`（脚本已能识别并放弃）
+- Google gtx：**429** 限流
+- bilibili `index-translate`：**可用**（必须带浏览器 UA，Python 默认 UA 会 412）
+⇒ 引擎顺序 mymemory→bilibili→google 里前两个都死，全靠 bilibili 兜底，一旦 bilibili 抖动就全灭。
+
+**改法（`work/translate/zalocn-translate.js` v1.0.11）**：
+1. 引擎顺序改为 **bilibili → mymemory → google**；
+2. `fetchWithTimeout` 把失败原因带出来（H###/T/E），状态行记录 `last=引擎:原因` 与失败原文前 28 字；
+3. 状态写入 `localStorage['zalocn-status']`（Zalo 关了 devtools 开关 `--remote-debugging-port` 会被 launcher 拒绝，只能靠 localStorage 观测）；
+4. 开机把 DOM 观测结果写 `localStorage['zalocn-boot']`（msgs/list/btn/group/auto）；
+5. 不再改 `document.title`（之前用来观测，会污染用户看到的窗口标题）。
+
+**打包方式改为外科式替换（重要）**：
+- `asar pack` 全量重打包 158MB/13k 文件在 Windows 上要 **30 分钟以上**（本次跑到 35 分钟未完，已 kill）；
+- 新增 `work/asar_patch_one.py`：只替换 asar 里一个文件的字节，其它文件原样搬运，**1 秒完成**。
+  - 关键点：JSON 补位必须用**空格**（0x00 会让解析器报 Extra data）；`MSYS_NO_PATHCONV=1` 必须加，否则 `/pc-dist/...` 参数会被 MSYS 改写成 Windows 路径导致匹配不到；改了文件要同步重算 `integrity.hash`。
+  - 校验：新包 13148 条 entry 与旧包键集一致，`/pc-dist/index.html` 字节一致，脚本内容 sha1 与工作区一致。
+
+**实测**：重打后 Zalo（26.11.20）标题一度显示 `ZALOCN v1.0.11 ok=19 fail=9`，证明翻译在跑；失败的 9 条是三个引擎全挂，原因码已埋点，等下次有聊天窗口时读 `localStorage['zalocn-status']` 的 `last=` 即可定位。
+**备份**：`resources\app.asar.bak.tr_20261127_211457`（161MB 替换前的原汉化包）。
+
+### 2026-11-27 追加：v1.0.12 —— 修「自己的双语消息被当成翻译失败」
+
+用户实测 `ok=46 fail=12`，读 `localStorage['zalocn-status']` 的 `last=`/`src=` 定位到失败样本：
+`是翻译错了吗？我看到翻译说你制作栅栏 Có phải ...` —— 全是**自己发的「中文+越南语」双语消息**。
+原因：`needsTranslate` 用 `isChinese()`（CJK ≥50%）判定，混合消息只有三四成中文 → 判为"需要翻译"，
+送进队列后三个引擎都近似返回原文 → `isValidTranslation` 判无效 → 3 次后给用户自己的消息插
+「翻译失败（请检查网络/API）」，既是假失败也污染界面。
+
+修：
+1. `needsTranslate` 目标是 zh 时改判 **CJK 占比 ≥30% 即视为已是中文，不翻**；
+2. `insertFailNote` 对自己的消息直接 return，不再插图。
+
+⚠ 版本号字符串仍写 v1.0.11（只在诊断行里，功能已是 v1.0.12），下次动这个文件时一起改。

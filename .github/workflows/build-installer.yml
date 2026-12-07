@@ -1,0 +1,61 @@
+name: Build Zalocn PC Installer
+
+on:
+  push:
+    branches: [pc-zh]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Sync latest work into installer/files
+        shell: bash
+        run: |
+          cd pc/installer
+          rm -rf files
+          mkdir -p files/translate files/seed files/bing
+          cp ../../work/auto_patch.py ../../work/01_parse.py ../../work/02_translate.py \
+             ../../work/03_apply.py ../../work/04_pack.py ../../work/05_force_promo_zh.py \
+             ../../work/asar_patch_one.py ../../work/corpus.json ../../work/inline.json \
+             ../../work/lang_en.json ../../work/lang_vi.json ../../work/overrides.json \
+             ../../work/trans_cache.json ../../work/zh_dict.json ../../work/zh_text.json files/
+          cp ../../work/translate/* files/translate/
+          cp ../../work/seed/* files/seed/
+          cp -r ../../work/bing/* files/bing/
+          cp ../../watch_zh.vbs files/
+          echo "files: $(find files -type f | wc -l)"
+
+      - name: Build Windows EXE
+        shell: bash
+        run: |
+          cd pc/installer
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o Zalocn-PC-Installer.exe .
+          ls -la Zalocn-PC-Installer.exe
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Zalocn-PC-Installer
+          path: pc/installer/Zalocn-PC-Installer.exe
+          retention-days: 90
+
+      - name: Publish to Release (tag trigger or manual)
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: pc-installer-latest
+          name: Zalocn PC Installer (latest)
+          files: pc/installer/Zalocn-PC-Installer.exe
+          generate_release_notes: false
