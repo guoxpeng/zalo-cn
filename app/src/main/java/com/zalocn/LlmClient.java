@@ -10,8 +10,6 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 
-import de.robv.android.xposed.XposedBridge;
-
 /**
  * 自定义大模型翻译客户端（OpenAI 兼容 /chat/completions 协议）。
  *
@@ -27,9 +25,9 @@ public class LlmClient {
      * 网络不通还是 API 报错，只能一律说“配置有误”（之前测试按钮的误判就是这么来的）。 */
     static String lastError = null;
 
-    /** 一次翻译调用的超时（毫秒）：连接 10 秒、读取 30 秒。 */
-    private static final int CONNECT_TIMEOUT_MS = 10000;
-    private static final int READ_TIMEOUT_MS = 60000;
+    /** [WXFY同步] 一次翻译调用的超时（毫秒）：连接 6 秒、读取 12 秒（缩短避免长时间卡"翻译中"）。 */
+    private static final int CONNECT_TIMEOUT_MS = 6000;
+    private static final int READ_TIMEOUT_MS = 12000;
 
     /**
      * 翻译一段文本。
@@ -141,7 +139,7 @@ public class LlmClient {
             InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
             String resp = readAll(is);
             if (code < 200 || code >= 300) {
-                XposedBridge.log(TAG + " LLM HTTP " + code + ": " + safeHead(resp));
+                ModLog.w(TAG, " LLM HTTP " + code + ": " + safeHead(resp));
                 lastError = classifyHttpError(code, resp, cfg.model);
                 return null;
             }
@@ -168,7 +166,7 @@ public class LlmClient {
             }
             return out;
         } catch (Throwable t) {
-            XposedBridge.log(TAG + " LLM translate fail: " + t);
+            ModLog.w(TAG, " LLM translate fail: " + t);
             lastError = classifyNetworkError(t);
             return null;
         } finally {

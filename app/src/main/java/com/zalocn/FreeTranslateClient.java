@@ -1,7 +1,5 @@
 package com.zalocn;
 
-import de.robv.android.xposed.XposedBridge;
-
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -33,8 +31,9 @@ import java.util.regex.Pattern;
 public class FreeTranslateClient {
 
     private static final String TAG = "[ZALO-ZH]";
-    private static final int CONNECT_TIMEOUT_MS = 15000;
-    private static final int READ_TIMEOUT_MS = 15000;
+    // [WXFY同步] 超时缩短到 8 秒，串联 failover 时不会等太久
+    private static final int CONNECT_TIMEOUT_MS = 8000;
+    private static final int READ_TIMEOUT_MS = 8000;
     private static final String UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     + "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
@@ -54,7 +53,7 @@ public class FreeTranslateClient {
                 return myMemory(text, fromLang, toLang);
             }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + " free translate " + engine + " fail: " + t);
+            ModLog.w(TAG, " free translate " + engine + " fail: " + t);
         }
         return null;
     }
@@ -185,7 +184,7 @@ public class FreeTranslateClient {
                     ? conn.getInputStream() : conn.getErrorStream();
             String resp = readAll(is);
             if (code < 200 || code >= 300) {
-                XposedBridge.log(TAG + " bing HTTP " + code);
+                ModLog.w(TAG, " bing HTTP " + code);
                 return null;
             }
             JSONArray arr = new JSONArray(resp);
@@ -268,7 +267,7 @@ public class FreeTranslateClient {
                     ? conn.getInputStream() : conn.getErrorStream();
             String resp = readAll(is);
             if (code < 200 || code >= 300) {
-                XposedBridge.log(TAG + " free HTTP " + code + ": " + urlStr.substring(0, Math.min(80, urlStr.length())));
+                ModLog.w(TAG, " free HTTP " + code + ": " + urlStr.substring(0, Math.min(80, urlStr.length())));
                 return null;
             }
             return resp;

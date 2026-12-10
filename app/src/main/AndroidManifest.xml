@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.zalocn"
-    android:versionCode="43"
-    android:versionName="3.0.11">
+    android:versionCode="44"
+    android:versionName="3.0.12">
 
     <uses-sdk android:minSdkVersion="27" android:targetSdkVersion="34" />
 
@@ -10,39 +10,75 @@
          （hook 在 Zalo 进程里跑，用的是 Zalo 自己的联网权限，所以之前“译”按钮
          能翻、测试按钮却报“配置有误”——设置页进程根本没联网权限。） -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 网络状态探测：NetBind / Ipv4Fallback 在选路前要判断当前网络类型。 -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <application
         android:label="Zalo中文增强模块"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
-        android:extractNativeLibs="false">
+        android:extractNativeLibs="false"
+        android:usesCleartextTraffic="true">
 
         <meta-data
             android:name="xposedmodule"
-            android:value="true" />
+            android:value="true"/>
         <meta-data
             android:name="xposeddescription"
-            android:value="Zalo 界面汉化 + 消息实时翻译：将 Zalo 英文/越南语界面翻译为简体中文（纯 UI 字符串替换，不改网络与账号数据）；消息翻译走用户自填的大模型 API" />
+            android:value="Zalo 界面汉化 + 消息实时翻译 + 撤回消息原文还原：将 Zalo 英文/越南语界面翻译为简体中文（纯 UI 字符串替换，不改网络与账号数据）；消息翻译走用户自填的大模型 API"/>
         <meta-data
             android:name="xposedminversion"
-            android:value="82" />
+            android:value="82"/>
         <!-- LSPosed API 93+ 新版 XSharedPreferences：声明后 LSPosed 把模块 prefs
              重定向到共享位置，仅作用域内的 Zalo 进程可读，普通 App 读不到。
              旧硬编码路径在安卓 16 上会被 SELinux 拦，故必须声明此项。 -->
         <meta-data
             android:name="xposedsharedprefs"
-            android:value="true" />
+            android:value="true"/>
         <meta-data
             android:name="xposedscope"
-            android:value="com.zing.zalo" />
+            android:value="com.zing.zalo"/>
+
+        <!-- 配置桥（ContentProvider）：宿主进程读模块的配置。
+             走 Provider 会被 Android 11+ 包可见性拦掉，只作兜底；
+             正常路径是下面的 ConfigReceiver 有序广播。 -->
+        <provider
+            android:name="com.zalocn.ConfigBridge"
+            android:authorities="com.zalocn.zalocncfg"
+            android:exported="true"
+            android:label="Zalo中文增强模块配置桥"/>
+
+        <!-- 配置接收器：宿主进程用显式组件的有序广播取配置
+             （显式组件不受包可见性限制，已实测可靠）。 -->
+        <receiver
+            android:name="com.zalocn.ConfigReceiver"
+            android:exported="true"/>
+
+        <!-- 消息存档接收器：宿主进程把收到的消息原文、撤回原文回查请求
+             都通过它转给模块进程（存档库在模块私有目录，宿主进程写不进）。 -->
+        <receiver
+            android:name="com.zalocn.ArchiveReceiver"
+            android:exported="true"/>
+
+        <!-- 消息存档（通知监听通道）：消息**到达即捕获**，不依赖会话是否被打开。
+             需要用户在「设置 → 通知访问」里手动授权；未授权时系统不会拉起本服务。 -->
+        <service
+            android:name="com.zalocn.ArchiveNotificationListener"
+            android:exported="true"
+            android:label="Zalo中文增强模块消息存档"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService"/>
+            </intent-filter>
+        </service>
 
         <activity
             android:name="com.zalocn.TranslateSettingsActivity"
             android:label="Zalo中文增强模块设置"
             android:exported="true">
             <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
     </application>

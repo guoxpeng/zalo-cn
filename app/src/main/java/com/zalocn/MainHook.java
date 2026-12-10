@@ -189,10 +189,147 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
+    /**
+     * 宿主 Context 就绪后的回调：此时才能跨进程问模块进程要配置。
+     *
+     * 【为什么要延迟重试】
+     *   Vector 的 initHook 跑在 Application 创建之前（实测 hostCtx=false），
+     *   这时读配置必然失败（拿不到宿主 Context）。
+     *   Application.attachBaseContext / onCreate 的 hook 又可能因为
+     *   「注册得太晚」而错过（这两个方法在 initHook 之前就调完了）。
+     *   所以这里挂一个后台重试：每隔一小段时间试一次，拿到配置为止。
+     *
+     * 【为什么要刷新 uiLocalize】
+     *   启动时读到的 uiLocalize 是默认值（true），
+     *   用户在设置页关掉汉化后，Zalo 进程必须能读到真实值。
+     */
+    private void onHostContextReady() {
+        try {
+            refreshConfigFromBridge();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " refresh config from bridge fail: " + t);
+        }
+    }
+
+    /**
+     * 后台重试：拿到真实配置为止。
+     *
+     * ⚠ 只在后台线程跑，且 HostConfigBridge.read() 内部已保证：
+     *   · 不在主线程做同步跨进程调用；
+     *   · 同一时刻只有一个刷新在跑（refreshing 标志）。
+     *   不会造成 UI 卡顿。
+     */
+    private void refreshConfigFromBridge() {
+        try {
+            new Thread(new Runnable() {
+                public void run() {
+                    for (int i = 0; i < 20; i++) {
+                        try {
+                            Thread.sleep(500L);
+                            if (HostContext.get() == null) {
+                                continue;
+                            }
+                            // read() 在后台线程会真正同步取一次配置
+                            if (HostConfigBridge.read() == null) {
+                                continue;
+                            }
+                            boolean v = TranslateConfig.loadForHook().uiLocalize;
+                            if (v != uiLocalize) {
+                                uiLocalize = v;
+                            }
+                            // 撤回气泡显示原文的开关（设置页「撤回信息抓取」）
+                            Map<String, String> cfgMap = HostConfigBridge.read();
+                            if (cfgMap != null) {
+                                String ro = cfgMap.get("recallOriginal");
+                                if (ro != null) {
+                                    RecallOriginal.setEnabled("true".equals(ro));
+                                }
+                            }
+                            XposedBridge.log(TAG + " config refreshed from bridge, uiLocalize=" + uiLocalize);
+                            return;
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " config refresh retry fail: " + t);
+                            return;
+                        }
+                    }
+                    XposedBridge.log(TAG + " config refresh give up after 20 tries");
+                }
+            }).start();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " start refresh thread fail: " + t);
+        }
+    }
+
     private void initHook(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
         if (!PKG.equals(lpparam.packageName)) {
             return;
         }
+        // 先把宿主 Context 存下来：ConfigBridge 跨进程问配置时要用。
+        //
+        // ⚠ Vector 的 LoadPackageParam 没有 appContext 字段（只有 appInfo），
+        //   标准 Xposed API 才有。直接写 lpparam.appContext 会编译期通过、
+        //   运行期抛 NoSuchFieldError（实测 initHook failed）。
+        //   所以用反射取，取不到就等 Application 创建后再补。
+        try {
+            java.lang.reflect.Field f = lpparam.getClass().getField("appContext");
+            Object o = f.get(lpparam);
+            if (o instanceof android.content.Context) {
+                HostContext.set((android.content.Context) o);
+            }
+        } catch (Throwable ignored) {
+        }
+        // 先 hook Application 的生命周期拿宿主 Context：
+        // ConfigBridge 跨进程问配置时要用（Zalo 进程读不到模块 prefs）。
+        // 必须排在读配置之前，否则第一次读到的还是默认值。
+        //
+        // ⚠ Vector 的 LoadPackageParam 没有 appContext 字段（只有 appInfo），
+        //   标准 Xposed API 才有，直接写 lpparam.appContext 会运行期抛
+        //   NoSuchFieldError（实测 initHook failed: No field appContext）。
+        //   所以 Context 只能从 Application 实例上拿。
+        try {
+            // attachBaseContext 声明在 ContextWrapper，不在 Application 上。
+            // Vector 的 legacy 桥只在目标类自身查找，findAndHookMethod 会抛
+            // NoSuchMethodError；用 HookUtil 沿父类链找。
+            if (!HookUtil.hookDeep(Application.class, "attachBaseContext",
+                    new Class<?>[]{Context.class}, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                Object self = param.thisObject;
+                                if (self instanceof Context) {
+                                    HostContext.set((Context) self);
+                                    onHostContextReady();
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    })) {
+                XposedBridge.log(TAG + " attachBaseContext not found (non-fatal)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " attachBaseContext hook fail: " + t);
+        }
+
+        // 兜底：onCreate 一定发生在 hook 注册之后，比 attachBaseContext 更可靠。
+        try {
+            HookUtil.hookDeep(Application.class, "onCreate",
+                    new Class<?>[]{}, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                Object self = param.thisObject;
+                                if (self instanceof Context) {
+                                    HostContext.set((Context) self);
+                                    onHostContextReady();
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " Application.onCreate hook fail: " + t);
+        }
+
         loadTranslations();
 
         // 界面汉化开关：Zalo 进程启动时读一次（MessageHook 同样在启动时读配置，
@@ -203,23 +340,9 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log(TAG + " uiLocalize config read fail, default true: " + t);
         }
-
-        // hook Application.attachBaseContext 以尽早持有应用 Context（备用）
-        try {
-            // attachBaseContext 声明在 ContextWrapper，不在 Application 上。
-            // Vector 的 legacy 桥只在目标类自身查找，findAndHookMethod 会抛
-            // NoSuchMethodError；用 HookUtil 沿父类链找。
-            if (!HookUtil.hookDeep(Application.class, "attachBaseContext",
-                    new Class<?>[]{Context.class}, new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                        }
-                    })) {
-                XposedBridge.log(TAG + " attachBaseContext not found (non-fatal)");
-            }
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + " attachBaseContext hook fail: " + t);
-        }
+        // 启动时读不到配置很正常（Application 还没创建）：
+        // 后台重试，拿到真实配置为止。
+        refreshConfigFromBridge();
 
         hookTextGetter(Resources.class, "getText", int.class);
         hookTextGetter(Resources.class, "getQuantityText", int.class, int.class);

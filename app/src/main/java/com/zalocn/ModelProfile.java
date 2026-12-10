@@ -3,8 +3,6 @@ package com.zalocn;
 import android.content.Context;
 import android.content.SharedPreferences;
 
-import de.robv.android.xposed.XposedBridge;
-
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -20,6 +18,8 @@ import java.util.List;
  * 设置页每次切换/编辑后都把当前模板的值同步写回扁平键。
  */
 public class ModelProfile {
+    static final String TAG = "ZALO-ZH";
+
     public String name;
     public String baseUrl;
     public String apiKey;
@@ -75,8 +75,7 @@ public class ModelProfile {
     public static List<ModelProfile> load(Context ctx) {
         List<ModelProfile> out = new ArrayList<ModelProfile>();
         try {
-            SharedPreferences sp = TranslateConfig.openPrefs(ctx);
-            String json = sp.getString("modelProfiles", null);
+            String json = readRawFromPrefs(ctx);
             if (json == null || json.length() == 0) {
                 return out;
             }
@@ -98,9 +97,27 @@ public class ModelProfile {
                 }
             }
         } catch (Throwable t) {
-            XposedBridge.log("ZALO-ZH load profiles fail: " + t);
+            ModLog.w(TAG, " load profiles fail: " + t);
         }
         return out;
+    }
+
+    /**
+     * 读原始 modelProfiles JSON 字符串。
+     *
+     * 供 ConfigBridge 使用：宿主进程（Zalo）读不到模块 prefs，
+     * 由模块进程把这段 JSON 交给它。
+     */
+    public static String readRawFromPrefs(Context ctx) {
+        try {
+            if (ctx == null) {
+                return null;
+            }
+            return TranslateConfig.openPrefs(ctx).getString("modelProfiles", null);
+        } catch (Throwable t) {
+            ModLog.w(TAG, " read raw profiles fail: " + t);
+            return null;
+        }
     }
 
     public static void save(Context ctx, List<ModelProfile> profiles) {
@@ -119,7 +136,7 @@ public class ModelProfile {
             SharedPreferences sp = TranslateConfig.openPrefs(ctx);
             sp.edit().putString("modelProfiles", arr.toString()).commit();
         } catch (Throwable t) {
-            XposedBridge.log("ZALO-ZH save profiles fail: " + t);
+            ModLog.w(TAG, " save profiles fail: " + t);
         }
     }
 
@@ -135,7 +152,7 @@ public class ModelProfile {
         try {
             TranslateConfig.openPrefs(ctx).edit().putString("activeProfile", name).commit();
         } catch (Throwable t) {
-            XposedBridge.log("ZALO-ZH save active profile fail: " + t);
+            ModLog.w(TAG, " save active profile fail: " + t);
         }
     }
 

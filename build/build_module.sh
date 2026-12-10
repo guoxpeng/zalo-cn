@@ -206,6 +206,87 @@ fi
   --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
   --out "$OUT" "$WORK/aligned.apk"
 
+# ---------------------------------------------------------------- 8. 产物校验
+# 【为什么必须校验】
+#   2026-12-09 教训：汇编步骤失败但返回 0，产出**残缺 APK**，
+#   装到手机上直接 VerifyError，模块整个加载不了。
+#   所以这里逐项检查产物，任何一项不对就直接 exit 1，绝不产出坏包。
+echo "== 8. 产物校验 =="
+
+fail() { echo "!! 校验失败: $1" >&2; exit 1; }
+
+[ -f "$OUT" ] || fail "产物不存在: $OUT"
+[ -s "$OUT" ] || fail "产物为空: $OUT"
+[ -s "$WORK/classes2.dex" ] || fail "classes2.dex 为空"
+[ -s "$WORK/apk/classes.dex" ] || fail "classes.dex 为空"
+[ -f "$WORK/apk/assets/xposed_init" ] || fail "缺少 assets/xposed_init"
+
+# xposed_init 必须指向真实存在的入口类
+XP_INIT="$(tr -d '\r\n' < "$WORK/apk/assets/xposed_init")"
+[ -n "$XP_INIT" ] || fail "xposed_init 为空"
+[ -f "$WORK/classes/com/zalocn/MainHook.class" ] || fail "入口类 MainHook 未编译"
+
+# d8 只打包 classes/com 下的类（de/robv 的 Xposed stub 只用于编译期），
+# 这里逐项校验 dex 内容 —— Vector 框架一旦检测到
+# 「The Xposed API classes are compiled into the module's APK」会直接拒载整个模块。
+#
+# 【为什么用 python 解析而不是 dexdump】
+#   dexdump -f 只打印文件头，不列类定义；用 grep 搜类名会**误判为 0**，
+#   等于校验形同虚设（2026-12-10 踩过）。这里直接解析 dex 的 class_defs，
+#   取每个类的类型描述符 —— 那才是「类定义」，也正是 Vector 判定的依据。
+#   （dex 里**引用** Xposed API 是正常的：模块要调它就必须有类型引用；
+#    Vector 拒的是把 Xposed API 的**实现**打进包里。）
+python3 - "$WORK/classes2.dex" <<'PYEOF'
+import struct, sys
+
+dex = open(sys.argv[1], 'rb').read()
+if dex[:4] != b'dex\n':
+    print('!! 校验失败: classes2.dex 不是合法 dex', file=sys.stderr)
+    sys.exit(1)
+
+string_ids_size, string_ids_off = struct.unpack_from('<II', dex, 0x38)
+type_ids_size, type_ids_off = struct.unpack_from('<II', dex, 0x40)
+class_defs_size, class_defs_off = struct.unpack_from('<II', dex, 0x60)
+string_ids = struct.unpack_from('<%dI' % string_ids_size, dex, string_ids_off)
+type_ids = struct.unpack_from('<%dI' % type_ids_size, dex, type_ids_off)
+
+def uleb(off):
+    r = s = 0
+    while True:
+        b = dex[off]; off += 1
+        r |= (b & 0x7f) << s
+        if not (b & 0x80):
+            return r, off
+        s += 7
+
+def get_str(idx):
+    off = string_ids[idx]
+    _, off = uleb(off)
+    end = dex.index(b'\x00', off)
+    return dex[off:end].decode('utf-8', 'replace')
+
+classes = []
+for i in range(class_defs_size):
+    base = class_defs_off + i * 32
+    classes.append(get_str(type_ids[struct.unpack_from('<I', dex, base)[0]]))
+
+xposed_defs = [c for c in classes if c.startswith('Lde/robv/')]
+if xposed_defs:
+    print('!! 校验失败: dex 含 Xposed API 类定义 %s —— Vector 会拒绝加载整个模块'
+          % xposed_defs, file=sys.stderr)
+    sys.exit(1)
+print('  校验: 无 Xposed API 类定义 (%d 个类) —— OK' % len(classes))
+
+required = ['ConfigBridge', 'ConfigReceiver', 'ArchiveReceiver',
+            'ArchiveNotificationListener', 'RecallOriginal', 'MessageArchive',
+            'HostConfigBridge', 'MainHook']
+for cls in required:
+    if ('Lcom/zalocn/%s;' % cls) not in classes:
+        print('!! 校验失败: dex 里缺少 com.zalocn.%s' % cls, file=sys.stderr)
+        sys.exit(1)
+print('  校验: 关键组件齐全 —— OK')
+PYEOF
+
 echo "== 完成 =="
 ls -la "$OUT"
 "$APKSIGNER" verify --print-certs "$OUT" 2>/dev/null | head -3 || true

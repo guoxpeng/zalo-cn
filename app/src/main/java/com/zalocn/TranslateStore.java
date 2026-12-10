@@ -14,8 +14,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-import de.robv.android.xposed.XposedBridge;
-
 /**
  * 翻译记忆 / 翻译缓存的本地存储。
  *
@@ -131,7 +129,7 @@ public class TranslateStore {
             cacheKeys.add(key);
             trimCache();
         } catch (Throwable t) {
-            XposedBridge.log(TAG + " putCached fail: " + t);
+            ModLog.w(TAG, " putCached fail: " + t);
         }
     }
 
@@ -147,7 +145,7 @@ public class TranslateStore {
             ed.apply();
             cacheKeys.remove(key);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + " removeCached fail: " + t);
+            ModLog.w(TAG, " removeCached fail: " + t);
         }
     }
 

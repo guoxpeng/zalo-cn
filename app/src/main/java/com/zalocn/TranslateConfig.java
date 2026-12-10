@@ -2,6 +2,7 @@ package com.zalocn;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.util.Log;
 import android.util.Xml;
 
 import org.xmlpull.v1.XmlPullParser;
@@ -11,8 +12,6 @@ import java.io.FileInputStream;
 import java.util.HashMap;
 import java.util.Map;
 
-import de.robv.android.xposed.XSharedPreferences;
-import de.robv.android.xposed.XposedBridge;
 
 /**
  * 翻译功能配置（自定义大模型 API 等）。
@@ -47,13 +46,13 @@ public class TranslateConfig {
     /**
      * 设置界面进程里不一定存在 XposedBridge（模块 APP 单独启动时没有被框架注入），
      * 直接调用会抛 NoClassDefFoundError 导致设置界面闪退，这里兜底退回 android.util.Log。
+     *
+     * ⚠ 绝对不能改成「把 Xposed API 的 stub 打进 APK」来兜底：
+     *   Vector 会判定「模块自带 Xposed API」并拒绝加载整个模块。
+     *   见 ModLog 类的说明。
      */
     static void logSafe(String msg) {
-        try {
-            XposedBridge.log(msg);
-        } catch (Throwable ignored) {
-            android.util.Log.w("ZALO-ZH", msg);
-        }
+        ModLog.w("ZALO-ZH", msg);
     }
     static final String PREFS_NAME = "zalocn_translate";
     /** 旧跨进程路径（仅作尽力回退；安卓 16 上 SELinux 会拦）。 */
@@ -113,7 +112,16 @@ public class TranslateConfig {
     // ---- Zalo 进程侧：缓存 ----
     private static volatile TranslateConfig cached;
     private static volatile long cachedMtime = -1;
-    private static volatile XSharedPreferences xsp;
+    /**
+     * XSharedPreferences 实例（Zalo 进程侧读配置用）。
+     *
+     * ⚠ 类型声明为 Object 而不是 XSharedPreferences：
+     *   本类同时运行在「设置页进程」和「Zalo 进程」。设置页进程没有 Xposed 框架，
+     *   若字段类型写成 XSharedPreferences，类加载时就要解析该类型 →
+     *   NoClassDefFoundError → 设置页闪退。声明成 Object 就只在真正用到的
+     *   Zalo 进程里通过反射访问，不产生静态引用。
+     */
+    private static volatile Object xsp;
     private static volatile boolean xspTried = false;
     private static volatile boolean xspLogged = false;
 
@@ -133,44 +141,70 @@ public class TranslateConfig {
     }
 
     /** 强制重读配置（不走缓存；“译”按钮、测试按钮这类用户主动操作用，保证读到最新保存值）。 */
+    /**
+     * 强制重读配置。
+     *
+     * ⚠ 卡死事故复盘：旧版在这里把 cached 清空并同步走桥接，
+     *   而 MessageHook.onBeforeSetMessage（UI 线程 setText hook）每次渲染消息都调它，
+     *   导致每条消息都阻塞 UI 线程最多 900ms —— Zalo 界面卡死。
+     *   现在：cached 由 HostConfigBridge 内部按有效期管理，
+     *   这里不再清缓存、也不再触发同步跨进程调用。
+     */
     public static TranslateConfig loadForHookFresh() {
         try {
             if (!xspTried) {
                 loadForHook(); // 还没建过 xsp：先走一次正常加载把它建起来
             }
             if (xsp != null) {
-                xsp.reload();
+                xspReload(xsp);
                 cached = fromXsp(xsp);
                 cachedMtime = -1;
                 return cached;
             }
-            // xsp 不可用：清掉文件缓存后走文件路径重读
-            cachedMtime = -1;
-            cached = null;
             return loadForHook();
         } catch (Throwable t) {
             return cached != null ? cached : new TranslateConfig();
         }
     }
 
-    /** Zalo 进程侧读取配置（XSharedPreferences + hasFileChanged/reload 缓存）。 */
+    /**
+     * Zalo 进程侧读取配置（XSharedPreferences + hasFileChanged/reload 缓存）。
+     *
+     * XSharedPreferences 全部走反射：
+     *   · 设置页进程里这个类不存在，必须保证本类被加载时不触发 NoClassDefFoundError；
+     *   · 老版本框架可能没有 getAll()，需要逐键兜底。
+     */
     public static TranslateConfig loadForHook() {
         try {
-            // ① 首选：LSPosed 新版 XSharedPreferences（xposedsharedprefs 重定向）。
+            // ① 首选：ConfigBridge 跨进程桥接。
+            //   Vector 的 legacy 桥把 Xposed 框架类放在框架自己的 ClassLoader 里，
+            //   模块代码 Class.forName("de.robv.android.xposed.XSharedPreferences") 会抛
+            //   ClassNotFoundException，XSharedPreferences 这条路在 Vector 上根本走不通。
+            //   而 /data/misc/<uuid>/prefs/ 是 700 root，宿主进程也读不了。
+            //   所以真正能拿到用户配置的唯一途径是问模块进程（ConfigBridge）。
+            Map<String, String> viaBridge = HostConfigBridge.read();
+            Log.i(TAG, "loadForHook: bridge keys=" + (viaBridge == null ? -1 : viaBridge.size())
+                    + " hostCtx=" + (HostContext.get() != null));
+            if (viaBridge != null && !viaBridge.isEmpty()) {
+                cached = fromMap(viaBridge);
+                cachedMtime = -1;
+                return cached;
+            }
+
+            // ② LSPosed 上的 XSharedPreferences（老框架/其它框架下有效）。
             if (!xspTried) {
                 xspTried = true;
                 try {
-                    xsp = new XSharedPreferences("com.zalocn", PREFS_NAME);
-                    xsp.reload();
+                    xsp = newXsp();
                 } catch (Throwable t) {
-                    logSafe(TAG + " XSharedPreferences unavailable, fallback to file path: " + t);
+                    logSafe(TAG + " XSharedPreferences unavailable: " + t);
                     xsp = null;
                 }
             }
             if (xsp != null) {
                 try {
-                    if (cached == null || xsp.hasFileChanged()) {
-                        xsp.reload();
+                    if (cached == null || xspHasFileChanged(xsp)) {
+                        xspReload(xsp);
                         cached = fromXsp(xsp);
                         cachedMtime = -1;
                     }
@@ -178,12 +212,13 @@ public class TranslateConfig {
                 } catch (Throwable t) {
                     if (!xspLogged) {
                         xspLogged = true;
-                        logSafe(TAG + " XSharedPreferences read fail, fallback to file path: " + t);
+                        logSafe(TAG + " XSharedPreferences read fail: " + t);
                     }
                     xsp = null;
                 }
             }
-            // ② 尽力回退：旧硬编码路径直接解析（安卓 16 上会被 SELinux 拦）。
+
+            // ③ 尽力回退：旧硬编码路径直接解析（安卓 16 上会被 SELinux 拦）。
             File f = new File(PREFS_FILE);
             long mtime = f.exists() ? f.lastModified() : -1;
             if (cached != null && mtime == cachedMtime) {
@@ -203,21 +238,140 @@ public class TranslateConfig {
         }
     }
 
-    /** 从 XSharedPreferences 的全部键值构造配置。 */
-    private static TranslateConfig fromXsp(XSharedPreferences xsp) {
-        Map<String, ?> all = xsp.getAll();
+    /**
+     * 从 XSharedPreferences 的全部键值构造配置（全部反射调用）。
+     */
+    private static TranslateConfig fromXsp(Object xsp) {
         Map<String, String> kv = new HashMap<String, String>();
-        if (all != null) {
-            for (Map.Entry<String, ?> e : all.entrySet()) {
-                Object v = e.getValue();
-                if (v instanceof String) {
-                    kv.put(e.getKey(), (String) v);
-                } else if (v instanceof Boolean) {
-                    kv.put(e.getKey(), ((Boolean) v).booleanValue() ? "true" : "false");
+        try {
+            Object all = xspGetAll(xsp);
+            if (all instanceof Map) {
+                for (Map.Entry<?, ?> e : ((Map<?, ?>) all).entrySet()) {
+                    Object v = e.getValue();
+                    String k = String.valueOf(e.getKey());
+                    if (v instanceof String) {
+                        kv.put(k, (String) v);
+                    } else if (v instanceof Boolean) {
+                        kv.put(k, ((Boolean) v).booleanValue() ? "true" : "false");
+                    } else if (v instanceof Number) {
+                        kv.put(k, String.valueOf(v));
+                    }
                 }
+                Log.i(TAG, "xsp read OK, keys=" + kv.size()
+                        + " hasModelProfiles=" + kv.containsKey("modelProfiles")
+                        + " modelProfilesLen=" + (kv.get("modelProfiles") == null ? -1 : kv.get("modelProfiles").length()));
+                return fromMap(kv);
+            }
+        } catch (Throwable t) {
+            logSafe(TAG + " xsp getAll fail: " + t);
+        }
+        // 兜底：老框架没有 getAll()，逐键读
+        String[] keys = {"baseUrl", "apiKey", "model", "engine", "enabled", "autoIncoming",
+                "customPrompt", "inputKeepOriginal", "incomingTargetLang", "outgoingTargetLang",
+                "uiLocalize"};
+        for (String k : keys) {
+            try {
+                String v = xspGetString(xsp, k, null);
+                if (v != null) {
+                    kv.put(k, v);
+                }
+            } catch (Throwable ignored) {
             }
         }
         return fromMap(kv);
+    }
+
+    // ---- XSharedPreferences 反射封装（避免静态引用 Xposed API）----
+
+    static Class<?> xspClass() throws Exception {
+        return Class.forName("de.robv.android.xposed.XSharedPreferences");
+    }
+
+    /**
+     * 新建一个能读模块 prefs 的句柄。多路尝试，按可靠性排序：
+     *
+     * ① android.app.AndroidAppHelper.getSharedPreferencesForPackage(pkg, name, mode)
+     *    —— Vector 提供的兼容层 API，它在框架自己的 ClassLoader 里 new
+     *    XSharedPreferences，因此能拿到框架提供的实现。这是最可靠的一路。
+     * ② 直接 new de.robv.android.xposed.XSharedPreferences
+     *    —— 在 LSPosed 上可用；但在 Vector 上模块 ClassLoader 找不到该类
+     *    （ClassNotFoundException: de.robv.android.xposed.XSharedPreferences），
+     *    因为 Vector 把框架类放在了独立的 loader 里，没有暴露给模块。
+     *
+     * ⚠ 两路都失败时返回 null，调用方会落到「文件兜底」。
+     *   而 /data/misc/<uuid>/prefs/<pkg>/ 对宿主进程不可读（/data/misc 是 700 root），
+     *   /data/data/<pkg>/shared_prefs/ 又因为用了 MODE_WORLD_READABLE 而不存在，
+     *   所以文件兜底实际上拿不到真实配置 —— 必须靠 ①②。
+     */
+    static Object newXsp() throws Exception {
+        // ① Vector 兼容层
+        try {
+            Class<?> helper = Class.forName("android.app.AndroidAppHelper");
+            java.lang.reflect.Method m = helper.getMethod(
+                    "getSharedPreferencesForPackage",
+                    String.class, String.class, int.class);
+            Object sp = m.invoke(null, "com.zalocn", PREFS_NAME, 0 /* MODE_PRIVATE */);
+            if (sp != null) {
+                Log.i(TAG, "xsp via AndroidAppHelper OK");
+                return sp;
+            }
+        } catch (Throwable t) {
+            Log.i(TAG, "xsp via AndroidAppHelper fail: " + t);
+        }
+        // ② 直接 new XSharedPreferences
+        Class<?> c = xspClass();
+        java.lang.reflect.Constructor<?> ctor = c.getConstructor(String.class, String.class);
+        Object o = ctor.newInstance("com.zalocn", PREFS_NAME);
+        try {
+            java.lang.reflect.Method reload = c.getMethod("reload");
+            reload.invoke(o);
+        } catch (Throwable ignored) {
+        }
+        Log.i(TAG, "xsp via XSharedPreferences OK");
+        return o;
+    }
+
+    static void xspReload(Object xsp) {
+        try {
+            xspClass().getMethod("reload").invoke(xsp);
+        } catch (Throwable t) {
+            // SharedPreferences（AndroidAppHelper 那路）没有 reload()，忽略即可
+        }
+    }
+
+    static boolean xspHasFileChanged(Object xsp) {
+        try {
+            Object r = xspClass().getMethod("hasFileChanged").invoke(xsp);
+            return r instanceof Boolean && ((Boolean) r).booleanValue();
+        } catch (Throwable t) {
+            // 没有 hasFileChanged（SharedPreferences 那路）：一律当作「变了」，
+            // 让上层重新读一遍。SharedPreferences 自身有缓存，风险可接受。
+            return true;
+        }
+    }
+
+    static Object xspGetAll(Object xsp) {
+        try {
+            if (xsp instanceof android.content.SharedPreferences) {
+                return ((android.content.SharedPreferences) xsp).getAll();
+            }
+            return xspClass().getMethod("getAll").invoke(xsp);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    static String xspGetString(Object xsp, String key, String def) {
+        try {
+            if (xsp instanceof android.content.SharedPreferences) {
+                return ((android.content.SharedPreferences) xsp).getString(key, def);
+            }
+            Object r = xspClass().getMethod("getString", String.class, String.class)
+                    .invoke(xsp, key, def);
+            return r instanceof String ? (String) r : def;
+        } catch (Throwable t) {
+            return def;
+        }
     }
 
     /** 从字符串键值表构造配置（XSharedPreferences 与旧 XML 解析共用）。 */

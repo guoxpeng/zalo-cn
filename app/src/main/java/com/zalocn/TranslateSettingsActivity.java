@@ -65,15 +65,17 @@ public class TranslateSettingsActivity extends Activity {
     // 主题无关
     private static final int ACCENT     = 0xFF4C9AFF; // 蓝色强调（暗色下稍亮，亮色沿用 Zalo 蓝）
 
-    private int cBg()      { return dark ? D_BG : L_BG; }
-    private int cCard()    { return dark ? D_CARD : L_CARD; }
-    private int cBorder()  { return dark ? D_BORDER : L_BORDER; }
-    private int cBorder2() { return dark ? D_BORDER2 : L_BORDER2; }
-    private int cText()    { return dark ? D_TEXT : L_TEXT; }
-    private int cText2()   { return dark ? D_TEXT2 : L_TEXT2; }
-    private int cHint()    { return dark ? D_HINT : L_HINT; }
-    private int cStatus()  { return dark ? D_STATUS : L_STATUS; }
-    private int cAccent()  { return dark ? ACCENT : 0xFF0068FF; }
+    // 统一色板：常量与判定都走 Colors 共享类（与 WXFY 同一套颜色）。
+    // 这里只保留方法名做代理，避免改动所有调用点。
+    private int cBg()      { return Colors.bg(this); }
+    private int cCard()    { return Colors.card(this); }
+    private int cBorder()  { return Colors.border(this); }
+    private int cBorder2() { return Colors.border2(this); }
+    private int cText()    { return Colors.text(this); }
+    private int cText2()   { return Colors.text2(this); }
+    private int cHint()    { return Colors.hint(this); }
+    private int cStatus()  { return Colors.status(this); }
+    private int cAccent()  { return Colors.accent(this); }
     private boolean isDarkMode() {
         try {
             int mask = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
@@ -88,6 +90,8 @@ public class TranslateSettingsActivity extends Activity {
     private EditText etModel;
     private CheckBox cbEnabled;
     private CheckBox cbUiLocalize;
+    /** 「撤回信息抓取」总开关（控制消息存档，独立于翻译配置）。 */
+    private CheckBox cbArchive;
     private Spinner spTargetLang;
     private Spinner spOutgoingLang;
     private Spinner spProfile;
@@ -105,6 +109,8 @@ public class TranslateSettingsActivity extends Activity {
     private int activeProfileIdx;
     /** 刷新模板下拉框时屏蔽 onItemSelected，避免 setAdapter/setSelection 误触发切换。 */
     private boolean updatingProfileSpinner;
+    /** 下拉框最后一项是「＋ 新建 AI 配置」；选中它时用这个常量识别。 */
+    private static final String NEW_PROFILE_ITEM = "＋ 新建 AI 配置";
 
     /** 文字框“每次修改自动保存”：输入停 500ms 后静默保存一次。 */
     private final Handler autoSaveHandler = new Handler(Looper.getMainLooper());
@@ -160,6 +166,11 @@ public class TranslateSettingsActivity extends Activity {
         addHint(cardSee, "打开后，别人发来的消息会在原文下方多一行译文。");
         cbUiLocalize = addCheck(cardSee, "Zalo系统汉化");
         addHint(cardSee, "打开后，Zalo 的界面文字显示中文；关掉恢复越文原样。改完要强停 Zalo 再重开才生效；消息翻译不受影响。");
+        cbArchive = addCheck(cardSee, "撤回信息抓取");
+        addHint(cardSee, "打开后，收到的消息先存一份到模块自己的数据里。"
+                + "对方撤回时 Zalo 会清掉原文，但这里仍能看到；"
+                + "关掉则不再新增存档（已有存档保留）。"
+                + "存档在「调试 → 消息存档」查看。");
 
         // 说：把自己要说的话翻成对方的语言。
         LinearLayout cardSay = newCard(root);
@@ -269,8 +280,115 @@ public class TranslateSettingsActivity extends Activity {
         cardDebug.addView(btnTestApi, topMarginLp(10));
         addHint(cardDebug, "测试当前配置是否正常，能不能用。");
 
+        // [ZALOCN] 消息存档入口：撤回后原文仍可在这里看到
+        buildArchiveSection(cardDebug);
+
         load();
         attachAutoSave();
+    }
+
+    // ============================================================
+    // 消息存档查看（撤回后原文仍在这里）
+    // ============================================================
+
+    /**
+     * 「调试」卡片里的消息存档入口。
+     *
+     * 存档本身由 MessageHook（渲染时）和 ArchiveNotificationListener（通知到达时）
+     * 两个通道写入 /data/data/com.zalocn/databases/archive.db，
+     * 这里只负责展示。
+     */
+    private void buildArchiveSection(LinearLayout cardDebug) {
+        addTitle(cardDebug, "消息存档");
+
+        final TextView tv = new TextView(this);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        tv.setTextColor(cText2());
+        tv.setText("统计中…");
+        cardDebug.addView(statusBox(tv), topMarginLp(10));
+
+        Button btnView = new Button(this);
+        btnView.setText("查看存档");
+        stylePrimary(btnView);
+        btnView.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showArchiveDialog();
+            }
+        });
+        cardDebug.addView(btnView, topMarginLp(10));
+        addHint(cardDebug,
+                "对方撤回后，原文仍保留在这里。存档在模块自己的数据里，清 Zalo 数据不影响。");
+
+        refreshArchiveCount(tv);
+    }
+
+    /** 后台统计存档条数（不能在主线程查库）。 */
+    private void refreshArchiveCount(final TextView tv) {
+        try {
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    final int n = MessageArchive.count(TranslateSettingsActivity.this);
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                tv.setText(n >= 0 ? ("已存档 " + n + " 条消息") : "存档读取失败");
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                }
+            }, "zalocn-archive-count").start();
+        } catch (Throwable t) {
+            tv.setText("存档读取失败");
+        }
+    }
+
+    /** 弹出最近存档列表（后台读库，不卡 UI）。 */
+    private void showArchiveDialog() {
+        try {
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    final String[] lines =
+                            MessageArchive.readRecent(TranslateSettingsActivity.this, 100);
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                if (lines == null || lines.length == 0) {
+                                    ThemedDialog.confirm(TranslateSettingsActivity.this,
+                                            "消息存档",
+                                            "还没有存档记录。\n\n"
+                                                    + "让消息在 Zalo 会话里显示一次即可存下；"
+                                                    + "或在「设置 → 通知访问」开启本模块，"
+                                                    + "没打开会话时也能存。",
+                                            "知道了", null, "", null);
+                                    return;
+                                }
+                                StringBuilder sb = new StringBuilder();
+                                for (int i = 0; i < lines.length; i++) {
+                                    if (i > 0) {
+                                        sb.append("\n\n");
+                                    }
+                                    sb.append(lines[i]);
+                                }
+                                ThemedDialog.confirm(TranslateSettingsActivity.this,
+                                        "最近 " + lines.length + " 条存档",
+                                        sb.toString(),
+                                        "关闭", null, "", null);
+                            } catch (Throwable t) {
+                                Log.e("ZALO-ZH", "show archive fail", t);
+                            }
+                        }
+                    });
+                }
+            }, "zalocn-archive-read").start();
+        } catch (Throwable t) {
+            Log.e("ZALO-ZH", "show archive fail", t);
+        }
     }
 
     /** 当前模板是否是免费网页翻译引擎（不用填 API 地址/密钥/模型）。 */
@@ -286,6 +404,8 @@ public class TranslateSettingsActivity extends Activity {
         etBaseUrl.setEnabled(!free);
         etApiKey.setEnabled(!free);
         etModel.setEnabled(!free);
+        // [WXFY同步] 4个UI一致性：补上 etCustomPrompt 的 enable/disable
+        etCustomPrompt.setEnabled(!free);
     }
 
     /** 把一个模板的 API 数据填进输入框（提示词不跟模板走，切换时不动）。 */
@@ -324,50 +444,174 @@ public class TranslateSettingsActivity extends Activity {
      * 16sp 字）+ 淡灰底色（#F5F5F5），比系统默认的白底窄选项好点、不容易误触。
      * 收起来的选中项不变（simple_spinner_item）。 */
     private ArrayAdapter<String> dropdownAdapter(final String[] items) {
-        return new ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, items) {
-            @Override
-            public View getView(int position, View convertView, ViewGroup parent) {
-                TextView tv = (TextView) super.getView(position, convertView, parent);
-                tv.setTextColor(cText());
-                return tv;
-            }
-            @Override
-            public View getDropDownView(int position, View convertView, ViewGroup parent) {
-                TextView tv = new TextView(TranslateSettingsActivity.this);
-                tv.setText(getItem(position));
-                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-                tv.setTextColor(cText());
-                tv.setPadding(dp(16), dp(12), dp(16), dp(12));
-                tv.setBackgroundColor(cBg());
-                return tv;
-            }
-        };
+        // 统一用共享的 ThemedSpinnerAdapter（与 WXFY 同一份实现），
+        // 文字与背景都跟随系统亮暗，避免两边各写一套又走样。
+        return new ThemedSpinnerAdapter(this, items);
     }
 
     /** 重建模板下拉框（新建/删除模板后调）；刷新期间屏蔽 onItemSelected。 */
     private void refreshProfileSpinner() {
         updatingProfileSpinner = true;
-        String[] names = new String[profiles.size()];
-        for (int i = 0; i < names.length; i++) {
+        // 最后一项固定是「＋ 新建 AI 配置」，用来新建大模型配置
+        String[] names = new String[profiles.size() + 1];
+        for (int i = 0; i < profiles.size(); i++) {
             names[i] = profiles.get(i).name;
         }
+        names[profiles.size()] = NEW_PROFILE_ITEM;
         ArrayAdapter<String> adapter = dropdownAdapter(names);
         spProfile.setAdapter(adapter);
         spProfile.setSelection(activeProfileIdx);
         updatingProfileSpinner = false;
     }
 
-    /** 只有用户新建的模板能删、能改名；系统预设隐藏这两个按钮。 */
+    /** 只有用户新建的模板能删、能改名；系统预设这两个按钮置灰（不是隐藏），
+     *  保证「翻译引擎」卡片里的按钮数量始终固定（保存/删除/改名 三个）。 */
     private void refreshProfileButtons() {
         boolean custom = profiles != null && activeProfileIdx >= 0
                 && activeProfileIdx < profiles.size()
                 && !profiles.get(activeProfileIdx).builtin;
-        btnRenameProfile.setVisibility(custom ? View.VISIBLE : View.GONE);
-        btnDeleteProfile.setVisibility(custom ? View.VISIBLE : View.GONE);
+        // [WXFY同步] 4个UI一致性：按钮始终可见，只用 enabled 表达可用性
+        btnRenameProfile.setVisibility(View.VISIBLE);
+        btnDeleteProfile.setVisibility(View.VISIBLE);
+        btnRenameProfile.setEnabled(custom);
+        btnDeleteProfile.setEnabled(custom);
     }
 
     /** 保存当前模板：把界面上当前填的 API 数据存进正在用的模板（改完本来也会
      * 自动保存，这个按钮是手动确认一次，并弹个提示）。 */
+    /**
+     * 新建 AI 配置：下拉框最后一项「＋ 新建 AI 配置」触发。
+     * 填 名称 / API 地址 / 密钥 / 模型，保存成一个自定义（非 builtin）模板并立即选中。
+     * 用自绘主题弹窗（ThemedDialog），暗色模式下也能看清。
+     */
+    private void showNewProfileDialog() {
+        try {
+            final LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            final EditText etName = addField(box, "名称", "例如 我的DeepSeek");
+            final EditText etUrl = addField(box, "API 地址", "例如 https://api.deepseek.com/v1");
+            final EditText etKey = addField(box, "API 密钥", "sk-…");
+            final EditText etModel = addField(box, "模型", "例如 deepseek-chat");
+            etKey.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+
+            final android.app.Dialog dlg = new android.app.Dialog(this);
+            dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+            LinearLayout root = new LinearLayout(this);
+            root.setOrientation(LinearLayout.VERTICAL);
+            root.setPadding(dp(20), dp(16), dp(20), dp(12));
+
+            TextView title = new TextView(this);
+            title.setText("新建 AI 配置");
+            title.setTextSize(19f);
+            title.setTypeface(Typeface.DEFAULT_BOLD);
+            title.setTextColor(cText());
+            root.addView(title);
+
+            android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+            scroll.addView(box, new android.widget.ScrollView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            root.addView(scroll, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+
+            TextView btnCancel = new TextView(this);
+            btnCancel.setText("取消");
+            btnCancel.setTextSize(15f);
+            btnCancel.setTextColor(cText2());
+            btnCancel.setPadding(dp(20), dp(10), dp(20), dp(10));
+            GradientDrawable bgCancel = new GradientDrawable();
+            bgCancel.setShape(GradientDrawable.RECTANGLE);
+            bgCancel.setCornerRadius(dp(22));
+            bgCancel.setColor(Color.TRANSPARENT);
+            bgCancel.setStroke(dp(1), cBorder2());
+            btnCancel.setBackground(bgCancel);
+
+            TextView btnOk = new TextView(this);
+            btnOk.setText("创建");
+            btnOk.setTextSize(15f);
+            btnOk.setTypeface(Typeface.DEFAULT_BOLD);
+            btnOk.setTextColor(Color.WHITE);
+            btnOk.setPadding(dp(24), dp(10), dp(24), dp(10));
+            GradientDrawable bgOk = new GradientDrawable();
+            bgOk.setShape(GradientDrawable.RECTANGLE);
+            bgOk.setCornerRadius(dp(22));
+            bgOk.setColor(cAccent());
+            btnOk.setBackground(bgOk);
+
+            LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            btnLp.leftMargin = dp(8);
+            row.addView(btnCancel, btnLp);
+            row.addView(btnOk, btnLp);
+            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rowLp.topMargin = dp(12);
+            root.addView(row, rowLp);
+
+            GradientDrawable bg = new GradientDrawable();
+            bg.setShape(GradientDrawable.RECTANGLE);
+            bg.setColor(cCard());
+            bg.setCornerRadius(dp(18));
+            root.setBackground(bg);
+
+            dlg.setContentView(root);
+            android.view.Window w = dlg.getWindow();
+            if (w != null) {
+                w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+                w.setLayout(dp(320), ViewGroup.LayoutParams.WRAP_CONTENT);
+            }
+            dlg.show();
+            if (w != null) {
+                w.setLayout(dp(320), ViewGroup.LayoutParams.WRAP_CONTENT);
+            }
+
+            btnCancel.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    dlg.dismiss();
+                }
+            });
+            btnOk.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    String name = etName.getText().toString().trim();
+                    String url = etUrl.getText().toString().trim();
+                    String key = etKey.getText().toString().trim();
+                    String model = etModel.getText().toString().trim();
+                    if (name.length() == 0) {
+                        Toast.makeText(TranslateSettingsActivity.this, "先填个名称", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    if (url.length() == 0 || model.length() == 0) {
+                        Toast.makeText(TranslateSettingsActivity.this, "API 地址和模型要填", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    if (ModelProfile.indexOfName(profiles, name) >= 0) {
+                        Toast.makeText(TranslateSettingsActivity.this, "这个名字已经有了", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    ModelProfile p = new ModelProfile(name, url, key, model, "ai", false);
+                    profiles.add(p);
+                    activeProfileIdx = profiles.size() - 1;
+                    ModelProfile.save(TranslateSettingsActivity.this, profiles);
+                    ModelProfile.saveActiveName(TranslateSettingsActivity.this, name);
+                    fillApiFields(p);
+                    refreshProfileSpinner();
+                    refreshProfileButtons();
+                    refreshEngineFields();
+                    saveQuietly();
+                    dlg.dismiss();
+                    Toast.makeText(TranslateSettingsActivity.this, "已创建“" + name + "”", Toast.LENGTH_SHORT).show();
+                }
+            });
+        } catch (Throwable t) {
+            Log.e("ZALO-ZH", "showNewProfileDialog fail", t);
+        }
+    }
+
     private void saveCurrentProfile() {
         try {
             saveQuietly();
@@ -391,20 +635,44 @@ public class TranslateSettingsActivity extends Activity {
             Toast.makeText(this, "系统预设不能改名", Toast.LENGTH_SHORT).show();
             return;
         }
-        final EditText etName = new EditText(this);
-        etName.setText(p.name);
-        etName.setSelection(p.name.length());
-        new AlertDialog.Builder(this)
-                .setTitle("改模板名字")
-                .setView(etName)
-                .setPositiveButton("保存", new DialogInterface.OnClickListener() {
+        // [WXFY同步] 用自绘主题弹窗：系统 AlertDialog 的浅色背景 + 暗色文字会看不清
+        ThemedDialog.prompt(this, palette(), "改模板名字", p.name, "模板名称",
+                "保存", new ThemedDialog.TextCallback() {
                     @Override
-                    public void onClick(DialogInterface d, int which) {
-                        renameCurrentProfile(etName.getText().toString().trim());
+                    public void onText(String name) {
+                        renameCurrentProfile(name);
                     }
-                })
-                .setNegativeButton("取消", null)
-                .show();
+                });
+    }
+
+    /** 把设置页的主题色打包给 ThemedDialog 用。 */
+    private ThemedDialog.Palette palette() {
+        return new ThemedDialog.Palette() {
+            @Override
+            public int card() {
+                return cCard();
+            }
+
+            @Override
+            public int text() {
+                return cText();
+            }
+
+            @Override
+            public int text2() {
+                return cText2();
+            }
+
+            @Override
+            public int border2() {
+                return cBorder2();
+            }
+
+            @Override
+            public int accent() {
+                return cAccent();
+            }
+        };
     }
 
     private void renameCurrentProfile(String name) {
@@ -492,6 +760,8 @@ public class TranslateSettingsActivity extends Activity {
         spTargetLang.setSelection(indexOfTargetLang(cfg.incomingTargetLang));
         spOutgoingLang.setSelection(indexOfTargetLang(cfg.outgoingTargetLang));
         cbInputKeepOriginal.setChecked(cfg.inputKeepOriginal);
+        // 存档开关独立于翻译配置，单独读
+        cbArchive.setChecked(MessageArchive.isEnabled(this));
         lastCfg = cfg;
         refreshProfileSpinner();
         refreshProfileButtons();
@@ -516,6 +786,14 @@ public class TranslateSettingsActivity extends Activity {
         cbEnabled.setOnCheckedChangeListener(autoSaveCheck);
         cbUiLocalize.setOnCheckedChangeListener(autoSaveCheck);
         cbInputKeepOriginal.setOnCheckedChangeListener(autoSaveCheck);
+        // 存档开关：只写它自己的 prefs，不进翻译配置
+        cbArchive.setOnCheckedChangeListener(
+                new android.widget.CompoundButton.OnCheckedChangeListener() {
+                    @Override
+                    public void onCheckedChanged(android.widget.CompoundButton b, boolean checked) {
+                        MessageArchive.setEnabled(TranslateSettingsActivity.this, checked);
+                    }
+                });
         spTargetLang.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) {
@@ -539,9 +817,16 @@ public class TranslateSettingsActivity extends Activity {
         spProfile.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) {
-                if (!updatingProfileSpinner) {
-                    switchProfile(pos);
+                if (updatingProfileSpinner) {
+                    return;
                 }
+                if (pos >= profiles.size()) {
+                    // 选中了「＋ 新建 AI 配置」：弹新建对话框，并把下拉恢复到当前模板
+                    spProfile.setSelection(activeProfileIdx);
+                    showNewProfileDialog();
+                    return;
+                }
+                switchProfile(pos);
             }
 
             @Override
@@ -629,12 +914,16 @@ public class TranslateSettingsActivity extends Activity {
             new Thread(new Runnable() {
                 @Override
                 public void run() {
+                    // [WXFY同步] 绑定 NOT_VPN 蜂窝网络（蜂窝下默认网络被VPN接管时国内API不通）
+                    NetBind.bind(TranslateSettingsActivity.this);
                     String out = null;
                     try {
-                        out = LlmClient.translate(
+                        // [WXFY同步] 只测当前模板的引擎，不做 failover。
+                        //   之前用 TransRouter.translate() 会串到 bing/mymemory 等免费引擎，
+                        //   导致「自己的 API 根本没配好，但测试显示能用」—— 那是假测试。
+                        out = TransRouter.translatePrimaryOnly(
                                 cfg, "你好，请问这个多少钱？", "zh", "vi", null);
                     } catch (Throwable t) {
-                        // LlmClient 本身不抛异常，这里只是兜底
                         Log.e("ZALO-ZH", "testApi translate fail", t);
                     }
                     final String fOut = out;
@@ -642,25 +931,28 @@ public class TranslateSettingsActivity extends Activity {
                         @Override
                         public void run() {
                             try {
+                                String route = TransRouter.primaryRoute();
                                 Log.d("ZALO-ZH", "testApi result out="
                                         + (fOut != null ? "ok" : "null")
-                                        + " lastError=" + LlmClient.lastError);
+                                        + " lastError=" + LlmClient.lastError
+                                        + " primaryRoute=" + route);
                                 btnTestApi.setEnabled(true);
                                 btnTestApi.setText("测试当前 API");
                                 if (fOut != null) {
+                                    // [WXFY同步] 结果写入 tvStatus 状态栏（Toast 在后台/虚拟屏会被吞）
+                                    tvStatus.setText("当前模板可用（引擎 " + route + "）：" + fOut);
                                     Toast.makeText(TranslateSettingsActivity.this,
-                                            "当前api配置能正常使用", Toast.LENGTH_LONG).show();
+                                            "当前模板配置能正常使用", Toast.LENGTH_LONG).show();
                                 } else {
-                                    // 失败直接报原因（连接失败 / API 地址有误 / 找不到模型 / API 错误），
-                                    // 别一律说“配置有误”。
                                     String reason = LlmClient.lastError;
+                                    String msg = reason != null ? reason
+                                            : "请检查 API 地址、密钥、模型与网络";
+                                    // [WXFY同步] 失败也写入状态栏
+                                    tvStatus.setText("当前模板不可用：" + msg);
                                     Toast.makeText(TranslateSettingsActivity.this,
-                                            reason != null ? reason
-                                                    : "请检查 API 地址、密钥、模型与网络",
-                                            Toast.LENGTH_LONG).show();
+                                            "当前模板不可用：" + msg, Toast.LENGTH_LONG).show();
                                 }
                             } catch (Throwable t) {
-                                // 回 UI 线程还出问题：只恢复按钮，绝不崩页面
                                 try {
                                     btnTestApi.setEnabled(true);
                                     btnTestApi.setText("测试当前 API");
@@ -672,7 +964,6 @@ public class TranslateSettingsActivity extends Activity {
                 }
             }).start();
         } catch (Throwable t) {
-            // 点下按钮的瞬间就出问题：恢复按钮并直接报原因，绝不退出页面
             try {
                 btnTestApi.setEnabled(true);
                 btnTestApi.setText("测试当前 API");
@@ -716,6 +1007,8 @@ public class TranslateSettingsActivity extends Activity {
             ModelProfile.save(this, profiles);
         }
         cfg.saveForSettings(this);
+        // [WXFY同步] 配置变了必须清 TransRouter 缓存，否则命中旧引擎/旧提示词的译文
+        TransRouter.clearCache();
         lastCfg = cfg;
         refreshStatus(cfg);
     }

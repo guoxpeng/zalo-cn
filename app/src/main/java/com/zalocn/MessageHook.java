@@ -1,6 +1,9 @@
 package com.zalocn;
 
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Handler;
@@ -82,6 +85,13 @@ public class MessageHook {
     private static volatile Class<?> clsO7g;
     private static volatile Class<?> clsChatRow;
     private static volatile Class<?> clsChatRowText;
+    private static volatile Class<?> clsUndoForProbe;
+
+    /** HostContext 还没好时，等有 Context 再注册回填 receiver。 */
+    private static volatile boolean pendingRestoreReceiver = false;
+
+    /** 回填 receiver 是否已注册。 */
+    private static volatile boolean restoreReceiverInstalled = false;
     private static volatile Class<?> clsChatView;
     private static volatile Class<?> clsMenuView;
     private static volatile Class<?> clsChatInputBar;
@@ -207,12 +217,20 @@ public class MessageHook {
         // 自动翻译就直接失效）。
         // 26.11.12 起消息对象从 vv3 改名为 ry3；两个名字都试，老版本仍可用。
         clsVv3 = firstClass(cl, "ry3", "vv3");
+        Class<?> clsMsgId = null;
+        try {
+            clsMsgId = Class.forName(
+                    "com.zing.zalo.data.entity.chat.message.MessageId", false, cl);
+        } catch (Throwable ignored) {
+        }
         if (clsVv3 == null) {
             XposedBridge.log(TAG + " message class (ry3/vv3) not found");
         }
         try {
             clsChatRow = Class.forName("com.zing.zalo.ui.chat.chatrow.ChatRow", false, cl);
             clsChatRowText = Class.forName("com.zing.zalo.ui.chat.chatrow.ChatRowText", false, cl);
+            clsUndoForProbe = Class.forName(
+                    "com.zing.zalo.ui.chat.chatrow.ChatRowUndo", false, cl);
         } catch (Throwable t) {
             XposedBridge.log(TAG + " ChatRow not found: " + t);
         }
@@ -232,6 +250,10 @@ public class MessageHook {
             } catch (Throwable ignored) {
                 ctorO7g = null;
             }
+        }
+        try {
+            RecallOriginal.setDx3Class(Class.forName("dx3", false, cl));
+        } catch (Throwable ignored) {
         }
         if (clsVv3 == null || clsChatRow == null) {
             XposedBridge.log(TAG + " row hook skipped (missing core classes)");
@@ -261,6 +283,189 @@ public class MessageHook {
                 });
         XposedBridge.log(TAG + " ChatRow.setMessage hook " + (rowHooked ? "installed" : "NOT installed"));
 
+        // [ZALOCN] 撤回气泡：让 ry3.I4() 对「已填好原文的撤回消息」返回 true。
+        //   I4() = a3() && b3() && !K3()，撤回消息恒为 false（a3/b3 依赖消息级上下文字段 p3，
+        //   撤回消息的 p3 为 null）。而 z2() 里 v5 = I4()，为 false 时不取抽屉原文，
+        //   抽屉就是空的 —— 所以必须让它为 true，抽屉才会去读 w7。
+        try {
+            HookUtil.hookDeep(clsVv3, "I4", new Class<?>[0], new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        // [临时诊断] 只观察，不改返回值。
+                        // 真正的开关要等确认 z2() 的分支条件后再开。
+                        if (Boolean.TRUE.equals(param.getResult())) {
+                            return;
+                        }
+                        if (RecallOriginal.hasOriginal(param.thisObject)) {
+                            android.util.Log.i(TAG, "I4 could be forced true: hasOriginal");
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            XposedBridge.log(TAG + " ry3.I4 hook installed");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " ry3.I4 hook fail: " + t);
+        }
+
+        // [ZALOCN] 撤回原文的跨进程回填：
+        //   存档库在模块进程（com.zalocn），Zalo 进程读不到自己的目录以外，
+        //   所以撤回时用广播向模块进程要原文，拿到后填进行对象并重绑刷新。
+        installRestoreReceiver(null);
+
+        // [ZALOCN] 消息一进入 Zalo 就存档 —— 不依赖渲染。
+        //   对方发完很快撤回时，主号侧可能还没渲染就被撤了，
+        //   渲染时存档就会漏掉这条，原文就再也找不回来。
+        //   ry3.x5/v5 是 Zalo 解析消息的入口，在这里存档最及时。
+        try {
+            Class<?> clsJson = Class.forName("org.json.JSONObject", false, cl);
+            // 【构造器是最全的入口】
+            //   消息对象无论从实时推送、离线同步还是本地库读出来，
+            //   都要先 new 一个 ry3。在构造器完成的那一刻存档，
+            //   就抢在「撤回把原文清掉」之前把内容落盘。
+            //   （之前只 hook 静态工厂 v5/x5/u5/w5，实测主号实时收消息不走这些。）
+            HookUtil.hookDeep(clsVv3, "<init>",
+                    new Class<?>[]{int.class, String.class, clsJson, boolean.class},
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                RecallOriginal.onMessageArrived(param.thisObject, "init-json");
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            HookUtil.hookDeep(clsVv3, "<init>",
+                    new Class<?>[]{int.class, clsMsgId},
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                RecallOriginal.onMessageArrived(param.thisObject, "init-mid");
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            XposedBridge.log(TAG + " ry3 ctor hook installed");
+            HookUtil.hookDeep(clsVv3, "v5", new Class<?>[]{clsJson}, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        RecallOriginal.onMessageArrived(param.getResult(), "v5");
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            HookUtil.hookDeep(clsVv3, "x5", new Class<?>[]{clsMsgId, clsJson, long.class},
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                RecallOriginal.onMessageArrived(param.getResult(), "x5");
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            HookUtil.hookDeep(clsVv3, "u5", new Class<?>[]{int.class, String.class, String.class},
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                RecallOriginal.onMessageArrived(param.getResult(), "u5");
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            HookUtil.hookDeep(clsVv3, "w5", new Class<?>[]{String.class, String.class},
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                RecallOriginal.onMessageArrived(param.getResult(), "w5");
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            XposedBridge.log(TAG + " message parse hook installed");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " message parse hook fail: " + t);
+        }
+
+        // [ZALOCN] 被撤回的消息：在**撤回提示行**（ChatRowUndo）上显示「淡黄原文」。
+        //
+        // 【Zalo 的实际结构（会话库实测 + smali 实证，2026-12-10）】
+        //   对方撤回一条消息后，主号侧的库里留下**两行**：
+        //     原消息行  rowid=N   MsgType=0   MsgContent 原文完整保留
+        //     撤回行    rowid=N+1 MsgType=36  内容空
+        //   Zalo 用 ChatRowUndo 渲染 p==36 的撤回行（显示「消息被撤回」），
+        //   用 ChatRowText 渲染 p==0 的正文行。
+        //
+        // 【为什么必须改 ChatRowUndo，不能改 ChatRowText】
+        //   2026-12-10 曾经把这里改成 ChatRowText + 判据「p==0 && s==4」，
+        //   结果**每一条对方发来的正常消息下面都被追加了一份淡黄原文**
+        //   （用户反馈：正常的消息下面也多了一条黄色的复制）。
+        //   根因：MsgStatus=4 的真实含义是「**对方发来的消息**」
+        //   （ry3.smali:6268：R3() 判发送者是我则 s=3，否则 s=4），
+        //   和「被撤回」毫无关系 —— s==4 精确等于「对方发的所有文本消息」。
+        //
+        // 【现在只挂 ChatRowUndo】
+        //   ChatRowUndo 只用于渲染 p==36 的撤回提示行，
+        //   在它上面改**不可能碰到任何正常消息**。
+        try {
+            HookUtil.hookDeep(clsUndoForProbe, "B2", new Class<?>[]{clsVv3}, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object msg = param.args[0];
+                        // 撤回提示行：只有 p==36 的行才补原文，普通消息行绝不碰。
+                        if (!RecallOriginal.isRecalledPrompt(msg)) {
+                            // 只处理 p==36 的撤回提示行。
+                            // 普通消息行（p==0）走的是 ChatRowText，根本不会进到这里。
+                            return;
+                        }
+                        Object r = param.getResult();
+                        if (!(r instanceof String) || ((String) r).length() == 0) {
+                            return;
+                        }
+                        // 原文来源：
+                        //   1) 撤回瞬间消息对象里还在（ry3.f）
+                        //   2) 进程内缓存（之前从存档回填过的）
+                        //   3) 都没有 -> 异步向模块进程（存档库）要，回来后重绘这一行
+                        //      ⚠ 绝不能在这里同步查 provider：UI 线程跨进程调用会卡死。
+                        String key = RecallOriginal.originalKeyOf(msg);
+                        String orig = RecallOriginal.findOriginalOf(msg);
+                        if (orig == null) {
+                            // 内存与库里都还没有 -> 异步向模块进程（存档库）要，
+                            // 回来后 applyRestored 会重绘这一行。
+                            RecallOriginal.askArchive(param.thisObject, msg, key);
+                            return;
+                        }
+                        param.setResult(((String) r) + "\n" + orig);
+                        RecallOriginal.markRecalledRow(param.thisObject);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            XposedBridge.log(TAG + " ChatRowUndo.B2 hook installed");
+            // 启动自检：验证「按 rowid-1 取被撤回原文」这条路在真机上成立。
+            // 放到后台线程，别在安装 hook 的主线程上做磁盘 IO。
+            try {
+                new Thread(new Runnable() {
+                    public void run() {
+                        try {
+                            Thread.sleep(2500L);
+                            RecallOriginal.selfCheck();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }).start();
+            } catch (Throwable ignored) {
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " ChatRowUndo.B2 hook fail: " + t);
+        }
+
         // 原文在上、译文在下：原生 I2() 的逻辑是“有译文时主文本 = 译文、抽屉 = 原文”，
         // 用户要的是反过来。在 I2() 算完之后、z2() 建布局之前把 n7/w7 对调。
         // I2() 每次重算都从 N0()/B2() 读新值，对调幂等；f2() 调 I2() 在先、i2()/z2() 建布局在后，
@@ -268,11 +473,37 @@ public class MessageHook {
         try {
             Class<?> clsChatRowHasCaption = Class.forName(
                     "com.zing.zalo.ui.chat.chatrow.ChatRowHasCaption", false, cl);
+            // [ZALOCN] 撤回原文着色：i2() 之后 A7(StaticLayout)/E7(CharSequence) 才定稿，
+            //   这时把原文那一段换成淡黄色 span，重建 StaticLayout。
+            //   StaticLayout 绘制时 span 的 ForegroundColorSpan 优先于 paint 的颜色，
+            //   所以「消息被撤回」保持原色、下面原文变淡黄。
+            Class<?> clsDx3 = firstClass(cl, "dx3");
+            if (clsDx3 == null) {
+                XposedBridge.log(TAG + " dx3 class not found, skip i2 colorize hook");
+            }
+            boolean i2Hooked = HookUtil.hookDeep(clsChatRowHasCaption, "i2",
+                    new Class<?>[]{clsVv3, clsDx3, int.class},
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                // 撤回提示行：确保显示「消息被撤回 + 淡黄原文」
+                                RecallOriginal.ensureRecallText(param.thisObject);
+                            } catch (Throwable t) {
+                                XposedBridge.log(TAG + " ensureRecallText error: " + t);
+                            }
+                        }
+                    });
+            XposedBridge.log(TAG + " ChatRowHasCaption.i2 hook "
+                    + (i2Hooked ? "installed" : "NOT installed"));
             HookUtil.hookDeep(clsChatRowHasCaption, "I2", new Class<?>[0],
                     new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
                             try {
+                                // [ZALOCN] 撤回气泡下方显示原文：
+                                //   I2() 跑完后 n7/w7/t7 才是最终值，这时填 w7 才不会被覆盖。
+                                RecallOriginal.onRowBound(param.thisObject);
                                 swapTranslationLayout(param.thisObject);
                             } catch (Throwable t) {
                                 XposedBridge.log(TAG + " swapTranslationLayout error: " + t);
@@ -282,6 +513,63 @@ public class MessageHook {
             XposedBridge.log(TAG + " ChatRowHasCaption.I2 hook installed");
         } catch (Throwable t) {
             XposedBridge.log(TAG + " ChatRowHasCaption hook fail: " + t);
+        }
+    }
+
+
+    /**
+     * 注册「撤回原文回填」的广播接收器（Zalo 进程侧）。
+     *
+     * 存档库在模块进程（com.zalocn），Zalo 进程读不到它的目录，
+     * 所以撤回后原文要通过广播向模块进程要，拿到后填进行对象并重绑刷新。
+     *
+     * @param fallbackCtx HostContext 还没就绪时用行对象的 Context
+     */
+    private static void installRestoreReceiver(Context fallbackCtx) {
+        try {
+            if (restoreReceiverInstalled) {
+                return;
+            }
+            // 【必须用 Application context 注册】
+            //   用 Activity context（row.getContext()）注册的话，
+            //   聊天页 Activity 重建/销毁后 receiver 就失效，
+            //   模块回传的原文就再也收不到 —— 表现为「更新模块后内容不显示」。
+            Context ctx = HostContext.get();
+            if (ctx == null) {
+                ctx = fallbackCtx == null ? null : fallbackCtx.getApplicationContext();
+            }
+            if (ctx == null) {
+                pendingRestoreReceiver = true;   // 等下次有 Context 再来
+                return;
+            }
+            ctx = ctx.getApplicationContext();
+            android.content.IntentFilter f = new android.content.IntentFilter(
+                    ArchiveReceiver.ACTION_RET_RESTORE);
+            final android.content.BroadcastReceiver recv = new android.content.BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, Intent in) {
+                    try {
+                        String key = in.getStringExtra("msgId");
+                        String content = in.getStringExtra("content");
+                        if (key == null || content == null || content.length() == 0) {
+                            return;
+                        }
+                        RecallOriginal.applyRestored(key, content);
+                    } catch (Throwable t) {
+                        android.util.Log.w(TAG, "restore recv fail: " + t);
+                    }
+                }
+            };
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                ctx.registerReceiver(recv, f, android.content.Context.RECEIVER_EXPORTED);
+            } else {
+                ctx.registerReceiver(recv, f);
+            }
+            restoreReceiverInstalled = true;
+            pendingRestoreReceiver = false;
+            XposedBridge.log(TAG + " restore receiver registered");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " restore receiver fail: " + t);
         }
     }
 
@@ -320,11 +608,37 @@ public class MessageHook {
 
     private static void onBeforeSetMessage(XC_MethodHook.MethodHookParam param) throws Exception {
         Object row = param.thisObject;
+        Object vv3 = param.args[0];
+
+        // [ZALOCN] 回填 receiver 延后注册（HostContext 可能还没就绪）
+        try {
+            if (pendingRestoreReceiver && row instanceof View) {
+                installRestoreReceiver(((View) row).getContext());
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // [ZALOCN] 消息存档：**必须放在类型过滤和翻译开关之前**。
+        //   1) 存档独立于翻译功能 —— 翻译关着也要存；
+        //   2) 要覆盖所有消息类型 —— 放在 isInstance 过滤后图片/文件就存不到了；
+        //   3) 撤回时 Zalo 会清空 MsgContent（实测 MsgType 变 36、内容变空），
+        //      重新渲染拿到的是空串，所以**只有第一次渲染时存得下**。
+        archiveMessage(row, vv3);
+
+        // [ZALOCN] 撤回气泡显示原文：必须在 ChatRowText 过滤之前。
+        //   撤回气泡是 ChatRowUndo（不是 ChatRowText 的子类），
+        //   放在过滤之后会整个漏掉 —— 这是之前注入一直空转的根因。
+        //   这里维护 (会话, 会话内序号) -> 原文 的内存表：
+        //   撤回消息 ry3.p==36 且 ry3.f==""，被撤回的原消息 ry3.e 比它小 1 且原文还在。
+        try {
+            RecallOriginal.onMessage(row, vv3);
+        } catch (Throwable ignored) {
+        }
+
         // v1 只做纯文本气泡（图片/文件等 caption 以后再说）。
         if (!clsChatRowText.isInstance(row)) {
             return;
         }
-        Object vv3 = param.args[0];
         if (vv3 == null) {
             return;
         }
@@ -340,6 +654,9 @@ public class MessageHook {
             return;
         }
         String text = (String) getField(vv3, "f");
+        // [ZALOCN] 撤回消息（实测 MsgType=36）的原文已被 Zalo 清空（f=""），
+        //   撤回原文的显示由 RecallOriginal 处理（拼在气泡主文本里 + 淡黄着色），
+        //   这里不参与翻译。
         if (text == null || text.trim().length() < 2) {
             return;
         }
@@ -457,7 +774,7 @@ public class MessageHook {
                 // 只有当源语言与目标语言相同（不该翻）时用 auto 让模型自行判断。
                 String from = (detected != null && detected.length() > 0) ? detected : "auto";
                 if (from.equalsIgnoreCase(targetLang)) from = "auto";
-                String translated = LlmClient.translate(c2, textRef, from, targetLang, context);
+                String translated = TransRouter.translate(c2, textRef, from, targetLang, context);
                 if (translated != null && store != null) {
                     store.putCached(textRef, "auto", targetLang, translated);
                 }
@@ -565,6 +882,10 @@ public class MessageHook {
             String key = messageKey(msgId);
             if (key == null) return null;
             String threadId = (String) getField(msgId, "c");
+            // 发送者 = ry3.c。
+            //   MessageId.c 是**会话对方** uid（= threadId，所有消息都一样）；
+            //   MessageId.d 才是消息 id 里的另一方；
+            //   真正的「谁发的」是 ry3.c（存档里 senderName 与它一致）。
             String sender = (String) getField(vv3, "c");
             if (origTexts.size() > 500) origTexts.clear();
         origTexts.put(key, text); origByVv3.put(vv3, text); // 记住纯原文
@@ -847,6 +1168,13 @@ public class MessageHook {
         if (n7 == null || w7 == null) {
             return;
         }
+        // [ZALOCN] 撤回气泡不做对调：
+        //   撤回行的 n7 = 「消息被撤回」（主文本）、w7 = 被撤回的原文（抽屉）。
+        //   用户要的就是「主行=撤回提示，下面另起一行=原文」，
+        //   对调会把原文顶到主行、撤回提示塞进抽屉，正好反了。
+        if (RecallOriginal.isRecallRow(row)) {
+            return;
+        }
         setField(row, "n7", w7);
         setField(row, "w7", n7);
         setField(row, "x7", null);
@@ -963,6 +1291,324 @@ public class MessageHook {
         } catch (Throwable ignored) {
         }
         return "vi";
+    }
+
+    // ============================================================
+    // 撤回后回填原文：让 Zalo 界面仍显示原消息
+    // ============================================================
+
+    /**
+     * 消息被撤回后（Zalo 清空了 MsgContent），用渲染时缓存的原文补回去。
+     *
+     * 【为什么用缓存而不是查存档库】
+     *   存档库在模块进程，跨进程同步读会阻塞 UI 线程 ——
+     *   上次 Zalo 连续 5 次 ANR 就是这么来的。
+     *   而 origTexts 是**渲染时就放进来的进程内缓存**（key -> 原文），
+     *   撤回通常发生在消息到达后不久，缓存里必然有，零跨进程调用。
+     *
+     * 【防循环】
+     *   塞回原文后，下一次渲染 text 就非空了，不会再进这个分支。
+     *   如果 Zalo 反复清空（每次渲染都从库里读空），会反复补 —— 这是期望行为，
+     *   开销只是一次 Map 查找 + 反射，可忽略。
+     *
+     * 【受开关控制】
+     *   设置页「撤回信息抓取」关掉时，这里也不补（保持 Zalo 原样）。
+     */
+    /**
+     * 把撤回消息的原文注入到「译文行」（气泡下方），让界面上能看到原消息。
+     *
+     * 【为什么不直接改主行】
+     *   主行显示「消息被撤回」是 Zalo 按撤回状态渲染的，而这个状态
+     *   不在 vv3 的数值字段里（遍历过全部字段，没有 36 那个值），
+     *   改内容字段不生效 —— 实测塞回原文后界面纹丝不动。
+     *
+     * 【为什么用译文槽】
+     *   injectTranslation 走的是原生译文槽 vv3.o3（p7g 结构，逆向确认过），
+     *   Zalo 会把译文放到气泡下方的独立一行，**不碰主行的撤回状态**。
+     *   翻译功能一直在用这条路径，稳定可靠。
+     *
+     * 效果：
+     *     ┌──────────────────┐
+     *     │   消息被撤回      │   ← 主行，Zalo 原样
+     *     │   原文内容…       │   ← 我们注入的译文行
+     *     └──────────────────┘
+     */
+    private static void injectRecalledLine(Object row, Object vv3, String orig) {
+        try {
+            if (vv3 == null || orig == null || orig.trim().length() == 0) {
+                return;
+            }
+            // 已经注入过就别再来（否则每次渲染都注入 + 重渲染 → 循环）
+            if (hasTranslation(vv3)) {
+                return;
+            }
+            TranslateConfig cfg = TranslateConfig.loadForHookFresh();
+            String target = (cfg != null && cfg.incomingTargetLang != null
+                    && cfg.incomingTargetLang.length() > 0)
+                    ? cfg.incomingTargetLang : "zh";
+            // 源语言只用于 Zalo 的槽位元数据：按内容猜，猜不出就当越南语
+            String from = containsHan(orig) ? "zh" : "vi";
+            injectTranslation(vv3, orig, from, target);
+            // 【必须重新渲染】注入只是改了数据，界面不会自己刷新。
+            //   实测：注入日志有了、界面纹丝不动，就是少了这一步。
+            if (row != null) {
+                callMethod(row, "setMessage", vv3);
+            }
+            android.util.Log.i("ZALO-ZH", "inject recalled line: target=" + target
+                    + " len=" + orig.length());
+        } catch (Throwable t) {
+            // 注入失败就维持原样，存档里还有原文
+            android.util.Log.w("ZALO-ZH", "inject recalled fail: " + t);
+        }
+    }
+
+
+    /** 是否数值类型（反射取值要用 Number 统一处理）。 */
+    private static boolean isNumeric(Class<?> c) {
+        return c == int.class || c == Integer.class
+                || c == long.class || c == Long.class
+                || c == byte.class || c == Byte.class
+                || c == short.class || c == Short.class;
+    }
+
+    /** 把 long 值塞回对应类型的字段（字段可能是 int/long/byte/short）。 */
+    private static Object coerce(Class<?> c, long v) {
+        if (c == int.class || c == Integer.class) return Integer.valueOf((int) v);
+        if (c == long.class || c == Long.class) return Long.valueOf(v);
+        if (c == byte.class || c == Byte.class) return Byte.valueOf((byte) v);
+        if (c == short.class || c == Short.class) return Short.valueOf((short) v);
+        return Integer.valueOf((int) v);
+    }
+
+    /**
+     * 把内存消息对象里的「撤回类型」降级成普通消息。
+     *
+     * 【为什么必须做】
+     *   实测：撤回后 Zalo 显示「消息被撤回」是**按 MsgType=36（0x24）**判断的，
+     *   不是看内容字段。只把内容塞回去、界面纹丝不动（回填日志有、界面没变）。
+     *   把 type 改成 0 后，Zalo 按普通消息渲染，才能看到原文。
+     *
+     * 【怎么找到 type 字段】
+     *   vv3 是混淆对象，字段名不可靠（内容是 "f"、消息 id 是 "b"）。
+     *   这里遍历所有 int 字段，找值等于 36 的那个 —— 36 = 0x24 是撤回类型，
+     *   在同一条消息对象里不会与其他字段撞值，误伤概率极低。
+     *
+     * 【只改内存，不碰数据库】
+     *   Zalo 的撤回状态同步、本地库都不动，只影响这一次的界面渲染。
+     *   下次从库里重新加载时仍是撤回状态 —— 但那时我们又会重新回填。
+     */
+    private static void demoteRecallType(Object vv3) {
+        try {
+            Field[] fs = vv3.getClass().getDeclaredFields();
+            StringBuilder dump = new StringBuilder();
+            int hits = 0;
+            for (int i = 0; i < fs.length; i++) {
+                Field f = fs[i];
+                Class<?> ct = f.getType();
+                // 只处理数值类型（int/Integer/long/Long/byte/Byte/short/Short）
+                if (!isNumeric(ct)) {
+                    continue;
+                }
+                try {
+                    f.setAccessible(true);
+                    Object v = f.get(vv3);
+                    if (v == null) {
+                        continue;
+                    }
+                    long lv = ((Number) v).longValue();
+                    // 诊断：把所有数值字段打出来，便于确认 type 到底是哪个、值多少
+                    if (dump.length() < 300) {
+                        dump.append(f.getName()).append('=').append(lv).append(' ');
+                    }
+                    if (lv == 36) {                        // 0x24 = 撤回
+                        f.set(vv3, coerce(ct, 0));         // 降级为普通消息
+                        hits++;
+                        android.util.Log.i("ZALO-ZH",
+                                "demote recall type: field=" + f.getName() + " 36->0");
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (hits == 0) {
+                // 没找到 36：把数值字段打出来，便于定位 type 到底叫什么、值多少
+                android.util.Log.i("ZALO-ZH", "demote: no field==36; numeric={"
+                        + dump + "}");
+            }
+        } catch (Throwable t) {
+            // 降不了就维持原样，至少存档里还有原文
+        }
+    }
+
+    /**
+     * 是否疑似「撤回占位文字」。
+     *
+     * Zalo 撤回后渲染的文案随语言变（中文「消息已撤回」、越南语「đã thu hồi」、
+     * 英文 recalled/unsend 等）。用关键词匹配，宁可多判：
+     *   误判的代价只是去 Map 里取一次原文再塞回去（塞的是同一条，无变化），
+     *   漏判的代价是撤回后看不到原文。
+     */
+    private static boolean looksLikeRecallPlaceholder(String t) {
+        if (t == null) {
+            return false;
+        }
+        String s = t.trim().toLowerCase();
+        if (s.length() == 0 || s.length() > 60) {
+            return false;      // 真实消息一般更长，不猜
+        }
+        return s.contains("撤回") || s.contains("已撤")
+                || s.contains("thu hồi") || s.contains("recall")
+                || s.contains("unsend") || s.contains("đã xóa");
+    }
+
+
+
+
+
+    /**
+     * 会话显示名解析：把 uid（如 466647090）换成 Zalo 自己显示的名字（如「小号」）。
+     *
+     * 数据源是 Zalo 的全局库 zalo_x_1.db 的 new_messages_2 表
+     * （uid -> displayName），渲染 hook 跑在 Zalo 进程里，读自己的库有权限。
+     *
+     * 【为什么要缓存】
+     *   渲染 hook 在 UI 线程，每次查库会卡。同一会话只在**首次**查一次，
+     *   之后走进程内 Map。SQLite 单行查询约 1ms，首次可接受。
+     *
+     * 【拿不到怎么办】
+     *   返回 null，存档里就存 uid 原样 —— 不编造名字。
+     */
+    private static final java.util.Map<String, String> THREAD_NAME_CACHE =
+            new java.util.HashMap<String, String>();
+
+    private static String resolveThreadName(Context ctx, String threadId) {
+        if (threadId == null || threadId.length() == 0) {
+            return null;
+        }
+        synchronized (THREAD_NAME_CACHE) {
+            String hit = THREAD_NAME_CACHE.get(threadId);
+            if (hit != null) {
+                return hit.length() == 0 ? null : hit;   // 空串表示"查过但没有"
+            }
+        }
+        String name = "";
+        android.database.sqlite.SQLiteDatabase db = null;
+        android.database.Cursor cur = null;
+        try {
+            String path = "/data/data/com.zing.zalo/databases/zalo_x_1.db";
+            db = android.database.sqlite.SQLiteDatabase.openDatabase(
+                    path, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY);
+            cur = db.rawQuery("SELECT displayName FROM new_messages_2 WHERE uid = ?",
+                    new String[]{threadId});
+            if (cur != null && cur.moveToFirst()) {
+                String v = cur.getString(0);
+                if (v != null && v.trim().length() > 0) {
+                    name = v.trim();
+                }
+            }
+        } catch (Throwable t) {
+            // 读不到就存 uid，不编造
+        } finally {
+            if (cur != null) {
+                try {
+                    cur.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            if (db != null) {
+                try {
+                    db.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        synchronized (THREAD_NAME_CACHE) {
+            if (THREAD_NAME_CACHE.size() > 200) {
+                THREAD_NAME_CACHE.clear();
+            }
+            THREAD_NAME_CACHE.put(threadId, name);
+        }
+        return name.length() == 0 ? null : name;
+    }
+
+    // ============================================================
+    // 消息存档：对方撤回后本地仍能看到原文
+    // ============================================================
+
+    /**
+     * 把消息原文交给模块进程落盘（非阻塞，失败静默，绝不影响渲染）。
+     *
+     * 【为什么必须在这里存】
+     *   实测 Zalo 撤回时**直接清空原文**：
+     *     撤回前 MsgStatus=3    MsgType=0   MsgContent='原文...'
+     *     撤回后 MsgStatus=-128 MsgType=36 MsgContent=''
+     *   事后从 Zalo 库里捞不回来，只能在第一次渲染时抢存。
+     *
+     * 【为什么走广播】
+     *   hook 跑在 Zalo 进程，存档库在模块私有目录 /data/data/com.zalocn/，
+     *   权限隔离写不进去（Zalo 也只有 READ_MEDIA_* 权限，写不了 sdcard）。
+     *   显式组件的广播不受包可见性限制 —— 与配置读取同一条已验证的路径。
+     *   ⚠ 用 sendBroadcast（异步），绝不能用有序广播 + wait：
+     *     上次 Zalo 连续 5 次 ANR 就是那样造成的。
+     */
+    private static void archiveMessage(Object row, Object vv3) {
+        try {
+            if (vv3 == null) {
+                return;
+            }
+            String text = (String) getField(vv3, "f");
+            if (text == null || text.trim().length() == 0) {
+                return;     // 撤回后重新渲染是空串，没有存的价值
+            }
+            // 撤回消息本身不存档：它的内容是「消息被撤回」这类提示，
+            // 存进去会污染存档、还会让存档的序号和撤回行对不上。
+            if (RecallOriginal.isRecalledMessage(vv3)) {
+                return;
+            }
+            Object msgId = getField(vv3, "b");
+            if (msgId == null) {
+                return;
+            }
+            String key = messageKey(msgId);
+            if (key == null || key.length() == 0) {
+                return;
+            }
+            String threadId = (String) getField(msgId, "c");
+            String sender = (String) getField(vv3, "c");
+
+            Context ctx = null;
+            if (row instanceof View) {
+                try {
+                    ctx = ((View) row).getContext();
+                } catch (Throwable ignored) {
+                }
+            }
+            if (ctx == null) {
+                ctx = HostContext.get();
+            }
+            if (ctx == null) {
+                return;
+            }
+
+            // 会话名：uid -> Zalo 自己显示的名字（查不到就存 uid 原样）
+            String threadName = resolveThreadName(ctx, threadId);
+
+            android.content.Intent i = new android.content.Intent(
+                    ArchiveReceiver.ACTION_ARCHIVE_MSG);
+            i.setClassName("com.zalocn", "com.zalocn.ArchiveReceiver");
+            i.putExtra("threadId", threadId == null ? "" : threadId);
+            i.putExtra("threadName", threadName == null ? "" : threadName);
+            i.putExtra("sender", sender == null ? "" : sender);
+            i.putExtra("msgId", key);
+            i.putExtra("content", text);
+            i.putExtra("timestamp", System.currentTimeMillis());
+            // 会话内序号：撤回消息靠它找被撤回的那条（不依赖渲染顺序）
+            i.putExtra("seq", RecallOriginal.seqOf(vv3));
+            // 消息唯一 id：撤回后 Zalo 会清空原文，靠它精确回查存档里的原文
+            i.putExtra("cliMsgId", RecallOriginal.cliMsgIdOf(vv3));
+            ctx.sendBroadcast(i);
+        } catch (Throwable t) {
+            // 存档失败绝不能影响消息渲染
+        }
     }
 
     private static String messageKey(Object msgId) {
@@ -1606,7 +2252,7 @@ public class MessageHook {
                             && c2.outgoingTargetLang.length() > 0
                             ? c2.outgoingTargetLang : "vi";
                     final String ctxStr = recentContext(threadId, text);
-                    final String translated = LlmClient.translate(c2, text, "zh", target2, ctxStr);
+                    final String translated = TransRouter.translate(c2, text, "zh", target2, ctxStr);
                     mainHandler().post(new Runnable() {
                         @Override
                         public void run() {
