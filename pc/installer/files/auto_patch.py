@@ -383,14 +383,20 @@ def run_pipeline(resources):
     node_dir = find_node_dir()
     env = dict(os.environ)
     env["PATH"] = node_dir + os.pathsep + env.get("PATH", "")
-    # gtx 经常 429 卡死整条流水线；默认用 bing（无需密钥，稳定性更好）
-    env.setdefault("ZALOPC_ENGINE", "bing")
+    # gtx 经常 429 卡死整条流水线；安装器自带 bing 依赖时优先 bing，否则回退 gtx。
+    bing_mod = os.path.join(HERE, "bing", "node_modules", "bing-translate-api")
+    env.setdefault("ZALOPC_ENGINE", "bing" if os.path.isdir(bing_mod) else "gtx")
     npx = os.path.join(node_dir, "npx.cmd") if os.name == "nt" else "npx"
     if not os.path.isfile(npx) and os.name == "nt":
         npx = "npx.cmd"
 
+    # 新电脑首次安装时这些目录还不存在（此前只在老机器上有），先建好
+    for _d in (RAW, EXTRACT):
+        os.makedirs(_d, exist_ok=True)
+
     log("=== 1/7 解包原 app.asar -> extract/ ===")
     wipe_dir(EXTRACT)
+    os.makedirs(EXTRACT, exist_ok=True)
     run_cmd([npx, "--yes", "@electron/asar", "extract", orig_asar, EXTRACT],
             env=env, timeout=900, label="asar extract")
 

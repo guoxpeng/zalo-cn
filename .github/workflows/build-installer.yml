@@ -35,6 +35,8 @@ jobs:
           cp ../../work/seed/* files/seed/
           cp -r ../../work/bing/* files/bing/
           cp ../../watch_zh.vbs files/
+          # 把 bing 翻译依赖装进内嵌目录，新电脑无需额外 npm install
+          (cd files/bing && npm ci --omit=dev --no-audit --no-fund)
           echo "files: $(find files -type f | wc -l)"
 
       - name: Build Windows EXE
@@ -57,5 +59,9 @@ jobs:
         with:
           tag_name: pc-installer-latest
           name: Zalocn PC Installer (latest)
+          body: |
+            Windows 一键安装包：自动检测本机 Zalo，安装汉化 + 自动翻译（v1.0.23）。
+            目标电脑需要已安装 Zalo、Python 3 和 Node.js（LTS）。
+            双击 exe 按提示操作；支持开机守护，Zalo 更新后自动重打。
           files: pc/installer/Zalocn-PC-Installer.exe
           generate_release_notes: false
