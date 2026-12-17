@@ -275,3 +275,16 @@ ZALOPC_WAIT_IDLE=0 python auto_patch.py   # Zalo 运行时不等退出，只生�
   4. MyMemory 非配额失败冷却 30s→1.5s，配额/限流仍冷却 30 分钟；`quotaFinished`/`responseStatus` 非 200/`QUOTA`/`LIMIT EXCEEDED` 都判失败并冷却。
 - 验证：`node --check` 通过；Node 模拟测试确认短消息单请求、长消息分 3 段且每段 <=450 字节、配额失败返回 QUOTA、目标语言越南语 URL 正确；本机真实 MyMemory 10 条越南语并发全部返回中文（1.28~4.08s）。
 - 安装：同步四份 JS（sha1 `bedb71f53080e14c3c929056793a1a1b1cd85caa`）；`auto_patch.py` 的 `TRANSLATE_VERSION` 升 `1.0.24`；用备份 + `asar_patch_one.py` 单文件替换安装到 `D:\Zalo\Zalo-26.12.10\resources\app.asar`（sha1 `c080005e3ef7b991b2a467b3273fac8885aa9656`，备份 `app.asar.bak_20261217_175440`），重启后 Zalo 8 进程正常，`auto_patch.py --check` 识别汉化=True 翻译注入=True。未在 Zalo 界面内人工查看译文显示。
+
+## 2026-12-17 使用配置的国内 API 作为首选引擎（v1.0.25：稳定性）
+
+- 现象：用户反馈仍不稳定，并说明“我使用的 url 是国内，国内网络可以用”。读取 Zalo Local Storage 的 `zalocn-config`（`%APPDATA%\ZaloData\Partitions\zalo\Local Storage\leveldb`，需解码 LevelDB/Snappy）确认用户配置：`apiUrl=https://index-translate.bilibili.com/v1/chat/completions`（默认值）、`apiKey` 空、`model=Index-Translate-9B`、`customPrompt` 为 1786 字地名对照提示词。
+- 根因：v1.0.22 起 `engineList()` 只在填了密钥或改了 API 地址时才启用 `bilibili` 引擎；用户只改了模型和提示词，地址是默认值、密钥为空，导致国内可用的 bilibili 引擎被排除，自动翻译只走 MyMemory/Google，且用户的地名提示词完全不生效。
+- 实测：本机到 `https://index-translate.bilibili.com/v1/chat/completions` 带浏览器 UA 返回 HTTP 200（0.3~1.2 秒），CORS `Access-Control-Allow-Origin: *` 且预检通过；不带 UA 返回 412（Electron renderer 自带浏览器 UA，不受影响）。`Index-Translate-9B`、`Index-Translate-35B-A3B` 均可用。
+- v1.0.25 改动（`translate/zalocn-translate.js`）：
+  1. `engineList()` 始终为 `['bilibili','mymemory','clients5','clients5s','google']`，配置的 API（默认国内 bilibili）为首选引擎。
+  2. 首选引擎优先：兜底引擎先返回的译文先缓存，等首选 API 返回失败或超时才采用，确保自定义模型和地名提示词生效；首选成功立即采用（不再被更快的 MyMemory 抢走）。
+  3. bilibili 超时 3/4s→6.5s；任务预算 9s→12s；失败冷却：普通失败 1.5s、限流/拒绝（429/412/403/401）10s；保存设置时清空引擎冷却立即生效。
+  4. 清理 LLM 返回的代码围栏和“译文：”等前缀；版本标记升 v1.0.25。
+- 验证：`node --check` 通过；Node 模拟测试 4 项全过（首选慢但成功→用首选译文、首选 500→用兜底、首选冷却中→不再请求首选直接用兜底、首选超时→约 6.5s 后用兜底）。同步四份 JS（sha1 `c6f54942ca8908ec036a3d63a80a7af237f69632`），`auto_patch.py` 升 `1.0.25`。
+- 安装：备份 `app.asar.bak_20261217_182323`，用 `asar_patch_one.py` 单文件替换安装到 `D:\Zalo\Zalo-26.12.10\resources\app.asar`（sha1 `fb5b6ebca7a8e7cf09e728a952db6e500ac5cf5a`），重启后 Zalo 8 进程正常，LevelDB 确认 `ZALOCN boot v1.0.25`。当前 Zalo 停在未打开会话的页面（msgs=0），尚未观察到真实消息经 bilibili 翻译的运行状态。

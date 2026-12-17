@@ -58,6 +58,11 @@
 //   v1.0.23 只走 Google 三接口导致全部失败。现将 MyMemory 加入默认竞速引擎（支持 CORS、
 //   国内可直连），超时放宽到 6.5 秒，超过 450 字节的长消息自动分段翻译；
 //   非配额类失败只冷却 1.5 秒，不再整批 30 秒不可用。
+// v1.0.25：修复用户配置的国内 API 没被使用：v1.0.22 起只有填了密钥或改了 API 地址才启用
+//   bilibili 引擎，而默认地址（index-translate.bilibili.com，国内可用）+ 只改模型/提示词时
+//   被排除，自动翻译只剩 MyMemory/Google。现在配置的 API 始终是首选引擎，先等它返回
+//   （自定义模型和地名提示词生效），失败或超时才用 MyMemory/Google 兜底；优先引擎超时放宽到
+//   6.5 秒，失败只冷却 1.5 秒（限流/拒绝 10 秒），设置保存后清空冷却立即生效。
 // v1.0.22：稳定 + 禁止无限重试/查询（全事件驱动）：
 //   ① 去掉 1 秒定时巡检和自动重试；只在启动、消息变化（MutationObserver）、滚动、点击（切换会话）时扫描。
 //   ② 自己发的含中文消息（中文+越南语双语）不再送去翻译，避免被反复重试占满队列。
@@ -81,7 +86,7 @@
     var _p = String((window.location && window.location.pathname) || '');
     if (/shared-worker|znotification|sqlite|child\.html|login\.html/i.test(_p)) return;
   } catch (e) {}
-  try { localStorage.setItem('zalocn-status', 'ZALOCN boot v1.0.24 ' + Date.now()); } catch (e) {}
+  try { localStorage.setItem('zalocn-status', 'ZALOCN boot v1.0.25 ' + Date.now()); } catch (e) {}
 
   // ---------- 配置（默认；可用 localStorage zalocn-config 覆盖） ----------
   var DEFAULTS = {
@@ -284,7 +289,7 @@
   var MAX_INFLIGHT = 8;
   var MAX_URGENT_EXTRA = 4; // 新消息/「译」按钮可越过并发上限的额外槽位
   var MAX_ROUNDS = 2;
-  var JOB_BUDGET_MS = 9000;
+  var JOB_BUDGET_MS = 12000;
   // 引擎失败冷却（熔断）：失败过的引擎在冷却期内跳过；所有引擎都在冷却时会等待最短冷却，
   // 不会像 v1.0.17 那样直接返回 all-cooling 失败。
   var engineCooldown = {};
@@ -304,9 +309,9 @@
       || !!(CFG.apiUrl && CFG.apiUrl !== DEFAULTS.apiUrl);
   }
   function engineList() {
-    if (customApiConfigured()) return ['bilibili', 'mymemory', 'clients5', 'clients5s', 'google'];
-    // v1.0.24：Google 三接口在国内网络全部超时，MyMemory 加入默认竞速（谁先回有效译文用谁）。
-    return ['mymemory', 'clients5', 'clients5s', 'google'];
+    // v1.0.25：配置的 API（默认国内 bilibili index-translate，国内可直连）始终作为首选引擎，
+    // 自定义模型/地名提示词由它生效；它失败或超时后才用 MyMemory/Google 兜底。
+    return ['bilibili', 'mymemory', 'clients5', 'clients5s', 'google'];
   }
   function callEngine(name, text, target, cb) {
     if (name === 'bilibili') callBilibili(text, target, cb);
@@ -318,7 +323,9 @@
   }
   // 失败后的冷却时间：Google 系只短暂冷却，避免一次 TLS 抖动让整批消息失败。
   function cooldownEngine(name, reason) {
-    if (name === 'bilibili') blockEngine(name, customApiConfigured() ? 2500 : 300000);
+    // v1.0.25：首选 API 失败只短冷却，避免一次抖动让整批消息改走没有提示词的免费接口；
+    // 限流/拒绝（429/412/403/401）冷却 10 秒。
+    if (name === 'bilibili') blockEngine(name, /H429|H412|H403|H401|QUOTA/i.test(reason) ? 10000 : 1500);
     else if (name === 'mymemory') blockEngine(name, /H429|QUOTA/i.test(reason) ? 1800000 : 1500);
     else if (/H429/.test(reason)) blockEngine(name, 5000);
     else blockEngine(name, 800);
@@ -335,7 +342,7 @@
   }
   function tel() {
     var doneCount = STAT.ok + STAT.skip;
-    var line = 'ZALOCN v1.0.24 ok=' + STAT.ok + ' fail=' + STAT.fail + ' skip=' + STAT.skip + ' q=' + queue.length +
+    var line = 'ZALOCN v1.0.25 ok=' + STAT.ok + ' fail=' + STAT.fail + ' skip=' + STAT.skip + ' q=' + queue.length +
       (doneCount ? ' avg=' + Math.round(STAT.sumMs / doneCount) + ' max=' + Math.round(STAT.maxMs) : '') +
       (STAT.lastEngine ? ' eng=' + STAT.lastEngine : '') +
       (STAT.last ? ' last=' + STAT.last : '') +
@@ -355,6 +362,9 @@
     var finished = false;
     var pending = 0;
     var launched = 0;
+    var launchedPref = false; // 首选 API（bilibili）是否已发出
+    var prefFinished = false; // 首选 API 是否已回包（成功/失败）
+    var alt = null;           // 兜底引擎先拿到的有效译文，等首选 API 失败/超时才用
     if (job.sawSame === undefined) job.sawSame = false;
 
     function done(ok, out, engine) {
@@ -392,6 +402,7 @@
     function roundFinished() {
       if (finished || pending > 0) return;
       if (job.sawSame) { done(true, job.text, ''); return; }
+      if (alt) { done(true, alt.out, alt.engine); return; }
       if (!launched) {
         // 全部引擎都在冷却：不消耗轮次、不判失败，等最早解封后重试。
         if (Date.now() - started >= JOB_BUDGET_MS) { done(false, ''); return; }
@@ -408,6 +419,7 @@
 
     function launch(name) {
       if (finished || engineBlocked(name)) return;
+      if (name === 'bilibili') { launchedPref = true; prefFinished = false; }
       launched++;
       pending++;
       callEngine(name, job.text, job.target, function (ok, out) {
@@ -421,8 +433,18 @@
             if (reasons.length < 12) reasons.push(name + ':same');
           } else if (isValidTranslation(job.text, job.target, out)) {
             clearEngine(name);
-            done(true, out, name);
-            return;
+            if (name === 'bilibili') {
+              done(true, out, name);
+              return;
+            }
+            if (launchedPref && !prefFinished) {
+              // v1.0.25：首选 API 还在路上，先记下兜底译文，等它返回失败/超时再用，
+              // 保证自定义模型和提示词优先。
+              if (!alt) alt = { out: out, engine: name };
+            } else {
+              done(true, out, name);
+              return;
+            }
           } else {
             if (reasons.length < 12) reasons.push(name + ':bad');
             blockEngine(name, 800);
@@ -432,8 +454,11 @@
           if (reasons.length < 12) reasons.push(name + ':' + reason);
           cooldownEngine(name, reason);
         }
+        if (name === 'bilibili') prefFinished = true;
+        if (prefFinished && alt) { done(true, alt.out, alt.engine); return; }
         if (Date.now() - started >= JOB_BUDGET_MS) {
           if (job.sawSame) done(true, job.text, '');
+          else if (alt) done(true, alt.out, alt.engine);
           else done(false, '');
           return;
         }
@@ -498,10 +523,16 @@
         stream: false,
         chat_template_kwargs: { enable_thinking: false }
       })
-    }, customApiConfigured() ? 4000 : 3000, function (ok, j) {
+    }, 6500, function (ok, j) {
       if (!ok || !j) { cb(false, typeof j === 'string' ? j : 'E'); return; }
       var out = j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
-      if (out) cb(true, String(out).trim()); else cb(false, 'EMPTY');
+      if (out) {
+        out = String(out).trim()
+          .replace(/^```[a-zA-Z]*\s*/, '').replace(/\s*```$/, '')
+          .replace(/^(译文|翻译结果|Translation)\s*[:：]\s*/i, '')
+          .trim();
+      }
+      if (out) cb(true, out); else cb(false, 'EMPTY');
     });
   }
   function callGoogle(text, target, cb) {
@@ -1170,6 +1201,7 @@
     var prevIncoming = CFG.incomingTarget;
     var prevAuto = CFG.autoTranslate;
     CFG = loadConfig();
+    engineCooldown = {}; // v1.0.25：配置已变，清空引擎冷却立即生效
     if (prevIncoming !== CFG.incomingTarget) resetVisibleTranslations();
     else if (!prevAuto && CFG.autoTranslate) scheduleRescan(50);
     // 「译」按钮标题跟着新目标语言走
@@ -1239,7 +1271,7 @@
     try {
       var _c = listContainer();
       localStorage.setItem('zalocn-boot', JSON.stringify({
-        v: '1.0.23',
+        v: '1.0.25',
         msgs: document.querySelectorAll('[data-qId]').length,
         list: _c ? String(_c.id || _c.className || _c.tagName).slice(0, 60) : 'none',
         btn: !!document.querySelector('.zalocn-translate-btn'),
@@ -1257,7 +1289,7 @@
     try { installTranslateButton(); } catch (e) { log('boot button error', e); }
     try { bindEvents(); } catch (e) { log('boot events error', e); }
     try { writeBootDiag(); } catch (e) {}
-    log('zalocn translate v1.0.24 ready, incoming->' + CFG.incomingTarget + ', outgoing->' + CFG.outgoingTarget);
+    log('zalocn translate v1.0.25 ready, incoming->' + CFG.incomingTarget + ', outgoing->' + CFG.outgoingTarget);
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
   else boot();
