@@ -35,8 +35,29 @@ work/*.asar
 work/*.log
 work/translate_patch_tmp/
 vector_ref/
+work/dist_trace*/
+work/_verify/
+work/_syntax_err.txt
+build_trace*/
+compact-app-pc.*.js
+*.pre_trace_*
 
 # installer 内嵌工程中不需要的部分（node_modules 由 CI 不需要，翻译兜底脚本用 embed 源码即可）
 pc/installer/files/bing/node_modules/
 pc/installer/Zalocn-PC-Installer.exe
 pc/installer/files/*.log
+
+# 2026-12 模块源码整理：排除本机构建树、验证副本与临时调试图（保留源码脚本与文档）
+work/build_*/
+work/dist_*/
+work/_*/
+work/_*
+work/09_port_fast_recall_v[2-9].py
+work/index.html
+work/render.*.js
+work/*.bat
+work/*.lnk
+work/new_list.txt
+work/orig_list.txt
+work/make_lnk.py
+work/nodeopts_hook.js

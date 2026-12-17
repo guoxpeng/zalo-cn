@@ -203,3 +203,63 @@ ZALOPC_WAIT_IDLE=0 python auto_patch.py   # Zalo 运行时不等退出，只生�
 2. `insertFailNote` 对自己的消息直接 return，不再插图。
 
 ⚠ 版本号字符串仍写 v1.0.11（只在诊断行里，功能已是 v1.0.12），下次动这个文件时一起改。
+
+---
+
+## 2026-12-16 自动翻译 API 修复（v1.0.17）
+
+- 现象：PC 端很多消息显示“翻译失败（请检查网络/API）”，新消息要等很久才出结果。
+- 根因（实测）：bilibili 公开接口长期返回 `invalid_request`（约 0.4s）；MyMemory 免费额度每天用尽，返回 429 / `MYMEMORY WARNING`（约 2.6s）；`translate.googleapis.com` gtx 被限流 429（约 13.7s）。旧顺序每条消息依次试完约 17s，失败率很高。
+- 修复：`translate/zalocn-translate.js` 升 v1.0.17——新增 `clients5.google.com/translate_a/t?client=dict-chrome-ex`（免密钥、有 `Access-Control-Allow-Origin: *`，CSP 原 `https://*.google.com` 已放行）作为默认首选；每个引擎失败冷却（熔断：clients5 15s / bilibili 30min / MyMemory 30min（配额）或 60s / gtx 10min（429）或 60s）；并发 3→4；超时缩短（MyMemory 8s、gtx 6s）。用户自填 API 密钥/地址/模型时仍优先用户配置。
+- 已同步 `build_26_12_10/pc-dist/zalocn-translate.js`、`_selftest_src/pc-dist/zalocn-translate.js`、`translate/zalocn-translate.js`（MD5 一致），重打包 `dist_26_12_10/app_zh.asar` 并替换 `D:\Zalo\Zalo-26.12.10\resources\app.asar`（备份 `app.asar.bak_20261216_134024`，meta sha1 已同步）。实测 26.12.10 群聊消息自动翻译成功，状态 `ZALOCN v1.0.17 ok=2 fail=0`。
+- 另查“图片加载不出来”：本机访问 Zalo 图片 CDN（`f19-zpc.zdn.vn` / `f64-zpg-r.zdn.vn` / `b-f11-zpc.zdn.vn` 等）TCP/TLS 多次超时（20s 无响应），`photo-stal-*`/`zpsocial2-*` 也要 2–6s；Zalo 只能显示模糊占位图。判断为本机到 Zalo 图片服务器的网络问题，与汉化/翻译注入无关。
+
+## 2026-12-16 自动翻译“翻译失败”与速度修复（v1.0.18 → v1.0.20）
+
+- v1.0.17 实测问题：本机到 `clients5.google.com` 约 1/4 新连接 TLS 握手失败；v1.0.17 失败一次就冷却 15s，且所有引擎冷却时立刻返回 `all-cooling`，后续整批消息瞬间失败（LevelDB 状态 `ok=9 fail=30 last=all-cooling`）。
+- v1.0.18：所有引擎冷却时等待最短冷却后重试，不再直接失败；译文与原文相同按“无需翻译”成功（不再把专有名词/已是目标语言判失败）；原 bilibili/MyMemory 不再参与默认链路。
+- v1.0.19 速度修复：实测单个 Google 连接会偶发卡 5～9s；v1.0.18 顺序等待导致 12 条消息约 67s。改为每条消息同时竞速 3 个 Google 接口（`clients5 /translate_a/t?client=dict-chrome-ex`、`clients5 /translate_a/single?client=gtx`、`translate.googleapis.com /translate_a/single?client=gtx`），谁先返回有效译文用谁；单请求超时 2.4s、最多 8 条并发、总预算 8s；译文持久化到 localStorage `zalocn-translate-cache`（最多 300 条），重开/切会话/历史消息直接命中缓存。状态诊断加 `avg=/max=` 耗时。
+- v1.0.20：队列优先级——观察器新增的新消息和「译」按钮插到队首，打开会话历史消息按从新到旧翻译，最新消息先出。
+- 实测：3 接口竞速 10 条消息 10/10 成功（并发 4/6/8 下平均约 0.2～1.7s，整批 0.3～4.6s，视网络波动）；已安装 v1.0.20 到 `D:\Zalo\Zalo-26.12.10\resources\app.asar`（sha1 `80135e9964611fb6beb0835acd34d12e26f0c2e8`，meta 已同步），启动后 LevelDB 出现 `ZALOCN boot v1.0.20`。
+
+## 2026-12-17 自动翻译“没显示/不稳定”修复（v1.0.21）
+
+- 现象：用户截图群聊里多条越南语消息没有译文框，反馈自动翻译仍不稳定；LevelDB 状态显示 `ok=48 fail=0 skip=30 avg=1604 max=5123 eng=bilibili`，说明翻译实际成功但界面不显示。
+- 根因：
+  1. 译文框是注入到 Zalo 消息节点里的普通 DOM。Zalo/React 重渲染消息列表时会把它清掉，但 `data-zalocn-done="1"` 还留在节点上；旧逻辑只看这个标记就直接 return，所以被清掉的译文框永远不会补回。
+  2. 新消息节点刚插入时文字可能还没渲染（空文本），旧逻辑把它当“无需翻译”直接 `markDone` 锁死，之后文字出来也不会翻。
+  3. 观察器只监听子元素新增，不监听文字节点/文字变更；重渲染后的补救只能等 2 秒巡检。
+- 修复：`translate/zalocn-translate.js` 升 v1.0.21——
+  - 每轮扫描和消息变更时核对译文框是否存在；缺失时用 `zalocn-translate-cache` 缓存立即补回（不再发网络请求），无缓存则清掉完成标记重译；
+  - 空文本不再标记完成，等文字渲染后翻译；
+  - MutationObserver 增加 `characterData` 与消息子树变动监听，重渲染后 250ms 内补回；巡检 2s→1s；
+  - 提速：单请求超时 2.4→1.8s、总预算 8→5s、最多 2 轮重试；新消息/「译」按钮可越过并发上限 10 额外 4 个槽位立即开始；
+  - 辅助页面（shared-worker/child/sqlite/znotification/login）不再执行聊天翻译脚本，避免覆盖 `zalocn-boot` 诊断状态。
+- 验证：jsdom mock 测试全部通过（空占位后出字、译文框被清后从缓存补回且不额外联网、定时巡检补回、新消息插队优先于慢历史、全部失败只显示一次失败提示、辅助页面不执行）。
+- 安装：同步三份 JS（sha1 `9d7c644da5504b50b9c40866712866e77a46344f`），用修正后的 `asar_patch_one.py` 单文件替换（修了 base 少算 3 字节对齐 + 去重 offset 复用两个 bug；Git Bash 下要 `MSYS_NO_PATHCONV=1`），已装到 `D:\Zalo\Zalo-26.12.10\resources\app.asar`（sha1 `e13bba173251daff97f44cfe88ca6140a38b0e4f`，meta 已同步，备份 `app.asar.bak_20261217_105304` 及 10:44 的旧 v1.0.20 备份）。启动后 LevelDB 确认 `ZALOCN boot v1.0.21`，Zalo 8 进程正常。
+
+## 2026-12-17 自动翻译稳定性（v1.0.22：事件驱动，禁止无限重试）
+
+- v1.0.21 实测 LevelDB 状态 `ok=7 fail=1 skip=142 avg=1774 max=6067`：用户旧配置里 `model=Index-Translate-9B` 让 `customApiConfigured()` 误判为自定义 API，把不稳定的 bilibili 拉进竞速；同时自己发的「中文+越南语」双语消息 CJK 占比 <30% 被当成待翻译，每次返回原文（skip）又被下一轮扫描重新请求，造成请求刷屏、占满队列，真实越南语消息变慢/失败。
+- 用户要求：不能无限循环重试/查询，可用触发式。
+- v1.0.22 改动：
+  1. 删除 `setInterval` 定时巡检与失败自动重试；改为启动扫描 + MutationObserver（消息变化/重渲染）+ 点击（切换会话）+ 滚动事件触发的去抖扫描（120~200ms）。
+  2. 每条消息只翻译 1 次（内部最多 2 轮）；失败显示「翻译失败，点击重试」，只有点击才再翻一次；不自动重试。
+  3. 自己发的含中文消息（双语）直接打 `data-zalocn-skip`，不发请求；译文与原文相同也打 skip，不再反复入队。
+  4. `customApiConfigured()` 只在填了 API 密钥或改了 API 地址时为真；仅模型名不同不再启用 bilibili。
+  5. 失败/成功标记都持久在节点上；React 重渲染清掉译文框后只从本地缓存补回，绝不再发网络请求。
+- 验证：jsdom 事件驱动测试全部通过（占位后出字、译文框被清/重渲染后仅从缓存补回不联网、新消息插队、失败只提示一次且无自动请求、点失败提示只重试一次、双语消息零请求、辅助页面跳过）。已同步三份 JS（sha1 `37c90916a5e317b6a2ba2356fd00ab0544948687`），用 `asar_patch_one.py` 单文件替换安装到 `D:\Zalo\Zalo-26.12.10\resources\app.asar`（sha1 `aed01978f21489c55c3cf19cfb58a3a80cda02da`，meta 已同步，备份 `app.asar.bak_20261217_110118`），重启后 LevelDB 确认 `ZALOCN boot v1.0.22`、Zalo 8 进程正常。
+
+## 2026-12-17 PC 模块自检与修复（v1.0.23 + 撤回追溯模块加固）
+
+- 翻译模块 v1.0.23 修复：
+  1. **跨模块标记冲突**：撤回追溯模块（fast-recall）会在消息节点写 `data-zalocn-done="1"`，与翻译模块旧标记同名，导致被它标记过的消息被翻译模块当成“已完成”而永不翻译。翻译模块改用独立属性 `data-zlt-done` / `data-zlt-skip` / `data-zlt-recall-done`。
+  2. **节点复用/消息编辑**：虚拟列表复用节点或消息文本改变时，旧标记会让新消息被跳过。现在记录 `data-zlt-qid` 与文本签名 `data-zlt-sig`，变了就清旧标记/旧译文框并重新翻译；翻译回调完成前核对当前文本，原文变了就丢弃旧译文重译。
+  3. **切换目标语言**：保存设置时作废旧语言的在途回调（`cfgGen`），清掉当前可见消息的旧语言译文框并重新翻译一次（仅在用户主动改语言时触发）。
+  4. **设置面板 bug**：保存“显示撤回信息”时旧代码用保存前的旧 CFG 写 `zalocn-recall-trace` 和广播，导致开关要再点一次才生效；现改用刚保存的 cfg。目标语言为越南语时的 `needsTranslate` 简化修正。输入框属性值增加 `& < > "` 转义。
+  5. 监听器忽略撤回模块插入的 `.zalocn-recall-box/.zalocn-recall-tr/.zalocn-recall-trans`，避免多余扫描。
+- 撤回追溯模块（`lazy/main-startup.*.js`、`lazy/default-login-main-startup-shared-worker.*.js` 内注入块，同步改了 `work/09_port_fast_recall_v10.py`）：
+  1. 翻译 fetch 增加超时（Google 2.5 秒 / MyMemory 4 秒，AbortController），不再可能永久挂起；
+  2. 撤回译文翻译失败时不再删属性让 700ms 轮询无限重发，改为标记 `data-zh-recall-tr="fail"` 停止重试；
+  3. 去掉 `setInterval(scanRecent,700)` 和 `setInterval(_saveDiagLS,3000)`，改为点击/滚动事件触发去抖扫描（250ms）。
+- 验证：`node --check` 通过；jsdom 测试全通过（含外部 data-zalocn-done 不阻断、节点复用重译、编辑中丢弃旧译文、切换语言重译、撤回开关立即生效、失败无自动重试、点击才重试一次等）。已同步三份 JS 并用 `asar_patch_one.py` 替换三个文件安装：已装 `app.asar` sha1 `3cc186c5e8eda259aafc9836787ca431b6a14459`（meta 已同步，备份 `app.asar.bak_20261217_111028`），重启后 LevelDB 确认 `ZALOCN boot v1.0.23`、Zalo 8 进程正常。

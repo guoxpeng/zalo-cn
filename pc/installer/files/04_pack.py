@@ -11,8 +11,8 @@ import io, sys, os, re, glob, json, subprocess, shutil, hashlib
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-BUILD = os.path.join(HERE, "..", "build_app")
-DIST = os.path.join(HERE, "dist_v2")
+BUILD = os.environ.get("ZALOPC_BUILDDIR") or os.path.join(HERE, "..", "build_app")
+DIST = os.environ.get("ZALOPC_DISTDIR") or os.path.join(HERE, "dist_v2")
 # Original install location. Auto-detect the newest installed Zalo version;
 # override explicitly with ZALOPC_INSTALL for other machines/versions.
 def detect_zhalo_resources():
