@@ -263,3 +263,15 @@ ZALOPC_WAIT_IDLE=0 python auto_patch.py   # Zalo 运行时不等退出，只生�
   2. 撤回译文翻译失败时不再删属性让 700ms 轮询无限重发，改为标记 `data-zh-recall-tr="fail"` 停止重试；
   3. 去掉 `setInterval(scanRecent,700)` 和 `setInterval(_saveDiagLS,3000)`，改为点击/滚动事件触发去抖扫描（250ms）。
 - 验证：`node --check` 通过；jsdom 测试全通过（含外部 data-zalocn-done 不阻断、节点复用重译、编辑中丢弃旧译文、切换语言重译、撤回开关立即生效、失败无自动重试、点击才重试一次等）。已同步三份 JS 并用 `asar_patch_one.py` 替换三个文件安装：已装 `app.asar` sha1 `3cc186c5e8eda259aafc9836787ca431b6a14459`（meta 已同步，备份 `app.asar.bak_20261217_111028`），重启后 LevelDB 确认 `ZALOCN boot v1.0.23`、Zalo 8 进程正常。
+
+## 2026-12-17 自动翻译失败根因修复（v1.0.24：国内网络 Google 接口全部超时）
+
+- 现象：用户反馈自动翻译仍不稳定、失败。本机实测本机网络到 3 个 Google 翻译接口（clients5 dict / clients5 single / translate.googleapis gtx）全部超时（curl HTTP 000，8 秒无响应），IPv4 同样超时；v1.0.23 默认引擎列表只剩这 3 个 Google 接口，所以所有消息都失败。
+- 可用接口实测：MyMemory `https://api.mymemory.translated.net/get` 国内可直连、`Access-Control-Allow-Origin: *` 支持浏览器跨域、单条约 1.2~4 秒、10 并发正常、译文质量可用；单次请求上限 500 字节，超过返回 403 `QUERY LENGTH LIMIT EXCEEDED`。Bing 网页接口可连通但无 CORS 头、edge auth 接口 404、LibreTranslate/有道/腾讯/百度/yandex 均不可用或需鉴权。
+- v1.0.24 改动（`translate/zalocn-translate.js`）：
+  1. 默认引擎列表加入 `mymemory`：`['mymemory','clients5','clients5s','google']`，所有引擎同时竞速，谁先返回有效译文就用谁；自定义 API 列表也加入 mymemory 兜底。
+  2. MyMemory 超时 2.4s→6.5s；整条任务预算 5s→9s；并发 10→8（加 urgent 4 槽）。
+  3. 长消息按句子/字符切成 <=450 字节分段并发翻译再拼接（避免 500 字节上限报 403）。
+  4. MyMemory 非配额失败冷却 30s→1.5s，配额/限流仍冷却 30 分钟；`quotaFinished`/`responseStatus` 非 200/`QUOTA`/`LIMIT EXCEEDED` 都判失败并冷却。
+- 验证：`node --check` 通过；Node 模拟测试确认短消息单请求、长消息分 3 段且每段 <=450 字节、配额失败返回 QUOTA、目标语言越南语 URL 正确；本机真实 MyMemory 10 条越南语并发全部返回中文（1.28~4.08s）。
+- 安装：同步四份 JS（sha1 `bedb71f53080e14c3c929056793a1a1b1cd85caa`）；`auto_patch.py` 的 `TRANSLATE_VERSION` 升 `1.0.24`；用备份 + `asar_patch_one.py` 单文件替换安装到 `D:\Zalo\Zalo-26.12.10\resources\app.asar`（sha1 `c080005e3ef7b991b2a467b3273fac8885aa9656`，备份 `app.asar.bak_20261217_175440`），重启后 Zalo 8 进程正常，`auto_patch.py --check` 识别汉化=True 翻译注入=True。未在 Zalo 界面内人工查看译文显示。

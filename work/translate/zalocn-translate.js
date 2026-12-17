@@ -54,6 +54,10 @@
 //      清掉旧语言译文框并重译当前可见消息（用户主动操作触发，一次）。
 //   ④ 修正设置面板保存时用旧值写撤回开关的问题；修正目标语言为越南语时的 needsTranslate。
 //   ⑤ 监听器忽略撤回追溯模块插入的框，避免多余扫描。
+// v1.0.24：修复国内网络“自动翻译失败”：实测本机到所有 Google 翻译接口均超时（HTTP 000），
+//   v1.0.23 只走 Google 三接口导致全部失败。现将 MyMemory 加入默认竞速引擎（支持 CORS、
+//   国内可直连），超时放宽到 6.5 秒，超过 450 字节的长消息自动分段翻译；
+//   非配额类失败只冷却 1.5 秒，不再整批 30 秒不可用。
 // v1.0.22：稳定 + 禁止无限重试/查询（全事件驱动）：
 //   ① 去掉 1 秒定时巡检和自动重试；只在启动、消息变化（MutationObserver）、滚动、点击（切换会话）时扫描。
 //   ② 自己发的含中文消息（中文+越南语双语）不再送去翻译，避免被反复重试占满队列。
@@ -77,7 +81,7 @@
     var _p = String((window.location && window.location.pathname) || '');
     if (/shared-worker|znotification|sqlite|child\.html|login\.html/i.test(_p)) return;
   } catch (e) {}
-  try { localStorage.setItem('zalocn-status', 'ZALOCN boot v1.0.23 ' + Date.now()); } catch (e) {}
+  try { localStorage.setItem('zalocn-status', 'ZALOCN boot v1.0.24 ' + Date.now()); } catch (e) {}
 
   // ---------- 配置（默认；可用 localStorage zalocn-config 覆盖） ----------
   var DEFAULTS = {
@@ -161,17 +165,60 @@
     if (target === 'vi') return /[a-zA-Z\u00C0-\u1EF9]/.test(b) && !/[\u4e00-\u9fff]/.test(b);
     return true;
   }
+  // v1.0.24：MyMemory 单次最多 500 字节，长消息按句子/字符切成 <=450 字节分段并发翻译。
+  function utf8Len(s) {
+    try { return new TextEncoder().encode(s).length; } catch (e) { return unescape(encodeURIComponent(s)).length; }
+  }
+  function splitForMyMemory(text, maxBytes) {
+    maxBytes = maxBytes || 450;
+    var parts = [], cur = '';
+    function flush() { if (cur.trim()) parts.push(cur.trim()); cur = ''; }
+    function pushSeg(seg) {
+      if (!seg) return;
+      if (utf8Len(cur + seg) <= maxBytes) { cur += seg; return; }
+      flush();
+      if (utf8Len(seg) <= maxBytes) { cur = seg; return; }
+      var chars = Array.from ? Array.from(seg) : seg.split('');
+      var piece = '';
+      for (var i = 0; i < chars.length; i++) {
+        if (piece && utf8Len(piece + chars[i]) > maxBytes) { parts.push(piece); piece = ''; }
+        piece += chars[i];
+      }
+      cur = piece;
+    }
+    var segs = String(text || '').match(/[^.!?。！？;；\n]*[.!?。！？;；\n]+|[^.!?。！？;；\n]+/g) || [String(text || '')];
+    for (var i = 0; i < segs.length; i++) pushSeg(segs[i]);
+    flush();
+    return parts;
+  }
   function callMyMemory(text, target, cb) {
     var pair = srcCode(text) + '|' + tgtCode(target);
-    var url = 'https://api.mymemory.translated.net/get?q=' + encodeURIComponent(text) +
-      '&langpair=' + encodeURIComponent(pair);
-    fetchWithTimeout(url, null, 2400, function (ok, j) {
-      if (!ok || !j) { cb(false, typeof j === 'string' ? j : 'E'); return; }
-      var d = j.responseData || {};
-      var out = d.translatedText || '';
-      if (out && /INVALID|QUOTA|MYMEMORY WARNING/i.test(out)) { cb(false, 'QUOTA'); return; }
-      if (out) cb(true, String(out).trim()); else cb(false, '');
-    });
+    var parts = splitForMyMemory(text, 450);
+    if (!parts.length) { cb(false, 'EMPTY'); return; }
+    var results = new Array(parts.length);
+    var left = parts.length, finished = false;
+    function fail(reason) { if (finished) return; finished = true; cb(false, reason || 'E'); }
+    for (var i = 0; i < parts.length; i++) {
+      (function (idx) {
+        var url = 'https://api.mymemory.translated.net/get?q=' + encodeURIComponent(parts[idx]) +
+          '&langpair=' + encodeURIComponent(pair);
+        fetchWithTimeout(url, null, 6500, function (ok, j) {
+          if (finished) return;
+          if (!ok || !j) { fail(typeof j === 'string' ? j : 'E'); return; }
+          var d = j.responseData || {};
+          var out = d.translatedText || '';
+          var st = Number(j.responseStatus || 0);
+          if (j.quotaFinished || (st && st !== 200) ||
+              (out && /INVALID|QUOTA|MYMEMORY WARNING|LIMIT EXCEEDED/i.test(out))) {
+            fail('QUOTA'); return;
+          }
+          if (!out) { fail('EMPTY'); return; }
+          results[idx] = String(out).trim();
+          left--;
+          if (left === 0) { finished = true; cb(true, results.join(' ')); }
+        });
+      })(i);
+    }
   }
   // v1.0.17：clients5.google.com 免密钥翻译接口（实测可用、速度快）。
   // 返回格式：sl=auto 时是 [["译文","检测源语"]]，指定 sl 时是 ["译文"]，统一解析。
@@ -234,10 +281,10 @@
   // Google gtx 在本机被限流成 429；bilibili index-translate 无密钥可用且译文质量更好。
   // 另外把状态写进 document.title，便于外部（自动化/支持）读到翻译是否在跑。
   var STAT = { ok: 0, fail: 0, skip: 0, last: '', lastSrc: '', lastEngine: '', sumMs: 0, maxMs: 0 };
-  var MAX_INFLIGHT = 10;
+  var MAX_INFLIGHT = 8;
   var MAX_URGENT_EXTRA = 4; // 新消息/「译」按钮可越过并发上限的额外槽位
   var MAX_ROUNDS = 2;
-  var JOB_BUDGET_MS = 5000;
+  var JOB_BUDGET_MS = 9000;
   // 引擎失败冷却（熔断）：失败过的引擎在冷却期内跳过；所有引擎都在冷却时会等待最短冷却，
   // 不会像 v1.0.17 那样直接返回 all-cooling 失败。
   var engineCooldown = {};
@@ -257,9 +304,9 @@
       || !!(CFG.apiUrl && CFG.apiUrl !== DEFAULTS.apiUrl);
   }
   function engineList() {
-    if (customApiConfigured()) return ['bilibili', 'clients5', 'clients5s', 'google'];
-    // 默认只走三个 Google 免密钥接口；bilibili/MyMemory 当前不是超时就是配额用尽，不再拖慢速度。
-    return ['clients5', 'clients5s', 'google'];
+    if (customApiConfigured()) return ['bilibili', 'mymemory', 'clients5', 'clients5s', 'google'];
+    // v1.0.24：Google 三接口在国内网络全部超时，MyMemory 加入默认竞速（谁先回有效译文用谁）。
+    return ['mymemory', 'clients5', 'clients5s', 'google'];
   }
   function callEngine(name, text, target, cb) {
     if (name === 'bilibili') callBilibili(text, target, cb);
@@ -272,7 +319,7 @@
   // 失败后的冷却时间：Google 系只短暂冷却，避免一次 TLS 抖动让整批消息失败。
   function cooldownEngine(name, reason) {
     if (name === 'bilibili') blockEngine(name, customApiConfigured() ? 2500 : 300000);
-    else if (name === 'mymemory') blockEngine(name, /H429|QUOTA/i.test(reason) ? 1800000 : 30000);
+    else if (name === 'mymemory') blockEngine(name, /H429|QUOTA/i.test(reason) ? 1800000 : 1500);
     else if (/H429/.test(reason)) blockEngine(name, 5000);
     else blockEngine(name, 800);
   }
@@ -288,7 +335,7 @@
   }
   function tel() {
     var doneCount = STAT.ok + STAT.skip;
-    var line = 'ZALOCN v1.0.23 ok=' + STAT.ok + ' fail=' + STAT.fail + ' skip=' + STAT.skip + ' q=' + queue.length +
+    var line = 'ZALOCN v1.0.24 ok=' + STAT.ok + ' fail=' + STAT.fail + ' skip=' + STAT.skip + ' q=' + queue.length +
       (doneCount ? ' avg=' + Math.round(STAT.sumMs / doneCount) + ' max=' + Math.round(STAT.maxMs) : '') +
       (STAT.lastEngine ? ' eng=' + STAT.lastEngine : '') +
       (STAT.last ? ' last=' + STAT.last : '') +
@@ -1210,7 +1257,7 @@
     try { installTranslateButton(); } catch (e) { log('boot button error', e); }
     try { bindEvents(); } catch (e) { log('boot events error', e); }
     try { writeBootDiag(); } catch (e) {}
-    log('zalocn translate v1.0.23 ready, incoming->' + CFG.incomingTarget + ', outgoing->' + CFG.outgoingTarget);
+    log('zalocn translate v1.0.24 ready, incoming->' + CFG.incomingTarget + ', outgoing->' + CFG.outgoingTarget);
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
   else boot();
