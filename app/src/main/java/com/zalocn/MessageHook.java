@@ -83,6 +83,10 @@ public class MessageHook {
     private static volatile Class<?> clsVv3;
     private static volatile Class<?> clsP7g;
     private static volatile Class<?> clsO7g;
+    /** 26.12.01 的标识类：gmg（h04.n3 的译文槽）、bmg（h04.o3 的译文槽）。
+     *  只用来识别版本（存在 = 26.12.01），不注入。 */
+    private static volatile Class<?> clsGmg;
+    private static volatile Class<?> clsBmg;
     private static volatile Class<?> clsChatRow;
     private static volatile Class<?> clsChatRowText;
     private static volatile Class<?> clsUndoForProbe;
@@ -215,8 +219,9 @@ public class MessageHook {
         final ClassLoader cl = lpparam.classLoader;
         // 逐步解析，任何一步失败只禁用对应功能，绝不能中断整段安装（否则气泡 hook 装不上，
         // 自动翻译就直接失效）。
-        // 26.11.12 起消息对象从 vv3 改名为 ry3；两个名字都试，老版本仍可用。
-        clsVv3 = firstClass(cl, "ry3", "vv3");
+        // 消息对象类名随 Zalo 版本变化：26.11.12 起 vv3→ry3，26.12.01 起→h04。
+        // 三个名字都试，老版本仍可用。
+        clsVv3 = firstClass(cl, "h04", "ry3", "vv3");
         Class<?> clsMsgId = null;
         try {
             clsMsgId = Class.forName(
@@ -224,7 +229,7 @@ public class MessageHook {
         } catch (Throwable ignored) {
         }
         if (clsVv3 == null) {
-            XposedBridge.log(TAG + " message class (ry3/vv3) not found");
+            XposedBridge.log(TAG + " message class (h04/ry3/vv3) not found");
         }
         try {
             clsChatRow = Class.forName("com.zing.zalo.ui.chat.chatrow.ChatRow", false, cl);
@@ -234,13 +239,24 @@ public class MessageHook {
         } catch (Throwable t) {
             XposedBridge.log(TAG + " ChatRow not found: " + t);
         }
-        // 译文槽对象：旧版 p7g，新版 mdg（构造签名相同）。
+        // 26.12.01 起原生译文槽改为「gmg 挂在 h04.n3 + fmg 值类」、o3 槽改为 bmg。
+        // 我们用 gmg/bmg 类的存在与否来识别「是否 26.12.01」：
+        //   - 26.12.01 上原生翻译渲染带「由 Zalo AI 翻译·更改语言」标签，会破坏
+        //     「原文在上、译文在下、无标签」的效果，所以该版本改走 injectedFallback
+        //     （译文直接拼进 f，气泡自绘成两行纯文本），不注入 n3/o3。
+        //   - 26.11.x 及更早没有 gmg/bmg，仍走旧 o3（mdg/p7g）槽位。
+        clsGmg = firstClass(cl, "gmg");
+        clsBmg = firstClass(cl, "bmg");
+        XposedBridge.log(TAG + " Zalo 26.12.01 detection: gmg=" + (clsGmg != null)
+                + ", bmg=" + (clsBmg != null));
+        // 旧版译文槽：p7g（26.11 之前）→ mdg（26.11.x）；26.12.01 已无此路径。
+        // 保留解析只为老版本兼容，26.12.01 上拿不到也不影响（走 injectedFallback）。
         clsP7g = firstClass(cl, "mdg", "p7g");
         if (clsP7g != null) {
             ctorP7g = findTranslationCtor(clsP7g);
         }
         if (ctorP7g == null) {
-            XposedBridge.log(TAG + " translation slot ctor unavailable, fallback to inline text");
+            XposedBridge.log(TAG + " legacy translation slot ctor unavailable (expected on 26.12.01)");
         }
         // 旧版 o7g(String,String) 在新版已不存在；拿不到就走兜底显示，不中断其它 hook。
         clsO7g = firstClass(cl, "ldg", "o7g");
@@ -252,7 +268,7 @@ public class MessageHook {
             }
         }
         try {
-            RecallOriginal.setDx3Class(Class.forName("dx3", false, cl));
+            RecallOriginal.setDx3Class(firstClass(cl, "dx3", "sy3"));
         } catch (Throwable ignored) {
         }
         if (clsVv3 == null || clsChatRow == null) {
@@ -283,7 +299,7 @@ public class MessageHook {
                 });
         XposedBridge.log(TAG + " ChatRow.setMessage hook " + (rowHooked ? "installed" : "NOT installed"));
 
-        // [ZALOCN] 撤回气泡：让 ry3.I4() 对「已填好原文的撤回消息」返回 true。
+        // [ZALOCN] 撤回气泡：让 I4() 对「已填好原文的撤回消息」返回 true。
         //   I4() = a3() && b3() && !K3()，撤回消息恒为 false（a3/b3 依赖消息级上下文字段 p3，
         //   撤回消息的 p3 为 null）。而 z2() 里 v5 = I4()，为 false 时不取抽屉原文，
         //   抽屉就是空的 —— 所以必须让它为 true，抽屉才会去读 w7。
@@ -292,21 +308,19 @@ public class MessageHook {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
-                        // [临时诊断] 只观察，不改返回值。
-                        // 真正的开关要等确认 z2() 的分支条件后再开。
                         if (Boolean.TRUE.equals(param.getResult())) {
                             return;
                         }
                         if (RecallOriginal.hasOriginal(param.thisObject)) {
-                            android.util.Log.i(TAG, "I4 could be forced true: hasOriginal");
+                            param.setResult(Boolean.TRUE);
                         }
                     } catch (Throwable ignored) {
                     }
                 }
             });
-            XposedBridge.log(TAG + " ry3.I4 hook installed");
+            XposedBridge.log(TAG + " h04.I4 hook installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + " ry3.I4 hook fail: " + t);
+            XposedBridge.log(TAG + " h04.I4 hook fail: " + t);
         }
 
         // [ZALOCN] 撤回原文的跨进程回填：
@@ -477,9 +491,10 @@ public class MessageHook {
             //   这时把原文那一段换成淡黄色 span，重建 StaticLayout。
             //   StaticLayout 绘制时 span 的 ForegroundColorSpan 优先于 paint 的颜色，
             //   所以「消息被撤回」保持原色、下面原文变淡黄。
-            Class<?> clsDx3 = firstClass(cl, "dx3");
+            // 26.12.01 起 i2() 第二参数类型从 dx3 改为 sy3；两个都试。
+            Class<?> clsDx3 = firstClass(cl, "dx3", "sy3");
             if (clsDx3 == null) {
-                XposedBridge.log(TAG + " dx3 class not found, skip i2 colorize hook");
+                XposedBridge.log(TAG + " dx3/sy3 class not found, skip i2 colorize hook");
             }
             boolean i2Hooked = HookUtil.hookDeep(clsChatRowHasCaption, "i2",
                     new Class<?>[]{clsVv3, clsDx3, int.class},
@@ -1182,30 +1197,47 @@ public class MessageHook {
         setField(row, "r7", null);
     }
 
-    /** 注入译文到原生槽位 vv3.o3（p7g），不碰原文 vv3.f。targetLang 是目标语代码（p7g.b 与 o7g 键）。 */
+    /** 注入译文：26.12.01 走「f = 原文\n译文」气泡内双行（injectedFallback），旧版走 vv3.o3=p7g/mdg。 */
     private static void injectTranslation(Object vv3, String translated, String detected,
             String targetLang) throws Exception {
-        // 优先用原生译文槽：译文显示在独立的一行（气泡下方），原文保持不变。
+        String from = (detected == null || detected.length() == 0) ? "vi" : detected;
+        // 26.12.01：Zalo 的原生翻译渲染（gl4 抽屉）带「由 Zalo AI 翻译 · 更改语言」标签，
+        // 会破坏「原文在上、译文在下、无标签」的效果。所以 26.12.01 不再注入 n3/o3 触发
+        // 原生翻译，而是直接把译文拼进 f 字段，气泡自绘 StaticLayout 天然渲染成两行纯文本。
+        // 判断「是否 26.12.01」以 gmg/bmg 类是否存在为准（26.11.x 没有这两个类）。
+        if (clsGmg != null || clsBmg != null) {
+            String orig = origByVv3.get(vv3);
+            if (orig == null) {
+                String cur = (String) getField(vv3, "f");
+                orig = (cur == null) ? "" : (injectedFallback.containsKey(vv3)
+                        && cur.indexOf('\n') > 0 ? cur.substring(0, cur.indexOf('\n')) : cur);
+                origByVv3.put(vv3, orig);
+            }
+            String shown = (orig.length() == 0) ? translated : orig + "\n" + translated;
+            setField(vv3, "f", shown);
+            injectedFallback.put(vv3, Boolean.TRUE);
+            return;
+        }
+        // 旧版原生译文槽：译文显示在独立的一行（气泡下方），原文保持不变。
         // mdg 结构(逆向确认)：mdg.a=源语言, b=目标语言码, c=显示开关, d=HashMap<语言码,ldg>；
         // mdg.a() 返回 ((ldg)d.get(b)).a，Zalo 据此把译文放到独立译文行。
         if (ctorP7g != null && ctorO7g != null) {
             HashMap<String, Object> map = new HashMap<String, Object>();
             map.put(targetLang, ctorO7g.newInstance(translated, ""));
-            String from = (detected == null || detected.length() == 0) ? "vi" : detected;
             Object slot = ctorP7g.newInstance(from, targetLang, Boolean.TRUE, map);
             setField(vv3, "o3", slot);
             return;
         }
         // 原生槽不可用才降级：f = 原文+"\n"+译文（同一框显示）
-        String orig = origByVv3.get(vv3);
-        if (orig == null) {
-            String cur = (String) getField(vv3, "f");
-            orig = (cur == null) ? "" : (injectedFallback.containsKey(vv3)
-                    && cur.indexOf('\n') > 0 ? cur.substring(0, cur.indexOf('\n')) : cur);
-            origByVv3.put(vv3, orig);
+        String orig2 = origByVv3.get(vv3);
+        if (orig2 == null) {
+            String cur2 = (String) getField(vv3, "f");
+            orig2 = (cur2 == null) ? "" : (injectedFallback.containsKey(vv3)
+                    && cur2.indexOf('\n') > 0 ? cur2.substring(0, cur2.indexOf('\n')) : cur2);
+            origByVv3.put(vv3, orig2);
         }
-        String shown = (orig.length() == 0) ? translated : orig + "\n" + translated;
-        setField(vv3, "f", shown);
+        String shown2 = (orig2.length() == 0) ? translated : orig2 + "\n" + translated;
+        setField(vv3, "f", shown2);
         injectedFallback.put(vv3, Boolean.TRUE);
     }
 
@@ -1215,6 +1247,17 @@ public class MessageHook {
         }
         if (injectedFallback.containsKey(vv3)) {
             return true;
+        }
+        // 26.12.01 走 h04.n3 注入：n3 非空且能取出非空译文即算已翻。
+        try {
+            Object n3 = getField(vv3, "n3");
+            if (n3 != null) {
+                Object a = callMethod(n3, "a");
+                if (a instanceof String && ((String) a).length() > 0) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
         }
         try {
             Object r = callMethod(vv3, "K3");
@@ -1249,6 +1292,18 @@ public class MessageHook {
     private static boolean hasValidTranslation(Object vv3, String targetLang) {
         if (vv3 == null) return false;
         if (injectedFallback.containsKey(vv3)) return true; // 我们自己的兜底注入可信
+        // 26.12.01：译文在 h04.n3（gmg），读 n3.a() 非空即有效。
+        try {
+            Object n3 = getField(vv3, "n3");
+            if (n3 != null) {
+                Object a = callMethod(n3, "a");
+                if (a instanceof String) {
+                    return ((String) a).trim().length() > 0;
+                }
+                return false;
+            }
+        } catch (Throwable ignored) {
+        }
         Object o3 = null;
         try { o3 = getField(vv3, "o3"); } catch (Throwable ignored) {}
         if (o3 == null) return false;
@@ -1637,7 +1692,8 @@ public class MessageHook {
     private static void installMenuHook(final XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
         final ClassLoader cl = lpparam.classLoader;
         clsMenuView = Class.forName("com.zing.zalo.ui.chat.contextmenu.MessageContextMenuView", false, cl);
-        // 菜单项工厂：旧版 u56.b，新版 zag.a / lnh.a（签名相同）。
+        // 菜单项工厂：旧版 u56.b，新版 zag.a / lnh.a（签名相同）；26.12.01 起菜单项
+        // 改为 hb6(int id, String label, int icon)，不再走工厂。
         String[] factories = {"u56", "zag", "lnh"};
         String[] names = {"b", "a"};
         for (String cn : factories) {
@@ -1659,14 +1715,19 @@ public class MessageHook {
             }
         }
         if (mU56b == null) {
-            XposedBridge.log(TAG + " menu factory not found, menu items disabled");
+            XposedBridge.log(TAG + " menu factory not found, will try hb6 ctor on 26.12.01");
         }
         // 图标/颜色字段在新版改名或移除，取不到就用 0（菜单仍可显示文字）。
-        iconTranslate = staticInt("lkk", "zds_ic_translator_line_32", 0);
+        // 26.12.01 图标资源类从 lkk 改为 f0l。
+        iconTranslate = staticInt("f0l", "zds_ic_translator_line_32", 0);
+        if (iconTranslate == 0) {
+            iconTranslate = staticInt("lkk", "zds_ic_translator_line_32", 0);
+        }
         colorB60 = staticInt("oik", "b60", 0);
 
-        // G6() 渲染前追加自定义项（X1 此时已由 w6() 填好原生项）。
-        boolean g6Hooked = HookUtil.hookDeep(clsMenuView, "G6", new Class<?>[0],
+        // 渲染前追加自定义项。26.12.01 起渲染方法从 G6() 改为 H6()（无参，X1 已填好原生项），
+        // 旧版是 G6()。两个都试，hook 到哪个用哪个。
+        boolean renderHooked = HookUtil.hookDeep(clsMenuView, "H6", new Class<?>[0],
                 new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
@@ -1684,38 +1745,79 @@ public class MessageHook {
                         }
                     }
                 });
-        XposedBridge.log(TAG + " menu G6 hook " + (g6Hooked ? "installed" : "NOT installed"));
-        // C6 点击分发：旧版 (int, vv3, xt3, boolean)，新版 (int, ry3, ow3, boolean)。
-        // 新版菜单项的点击由通用 listener wg2.onClick(View) 处理；hook 它，
-        // 若被点 View 的文本是“重新翻译”，就地执行重翻（不受 ViewHolder 复用覆盖影响）。
+        XposedBridge.log(TAG + " menu H6 hook " + (renderHooked ? "installed" : "NOT installed"));
+        if (!renderHooked) {
+            boolean g6Hooked = HookUtil.hookDeep(clsMenuView, "G6", new Class<?>[0],
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                onBeforeMenuRender(param);
+                            } catch (Throwable t) {
+                                XposedBridge.log(TAG + " onBeforeMenuRender error: " + t);
+                            }
+                        }
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                wireRetranslateClick(param.thisObject);
+                            } catch (Throwable t) {
+                            }
+                        }
+                    });
+            XposedBridge.log(TAG + " menu G6 hook " + (g6Hooked ? "installed" : "NOT installed"));
+        }
+        // 26.12.01 点击分发：菜单项点击由通用 listener m9d.h(hb6) 处理（hb6.a 是 id）。
+        // hook 它，若 id 是我们自定义的「显示/隐藏译文」「重新翻译」就就地执行。
         try {
-            Class<?> wg2 = firstClass(cl, "wg2");
-            if (wg2 != null) {
-                HookUtil.hookDeep(wg2, "onClick", new Class<?>[]{View.class},
-                        new XC_MethodHook() {
-                            @Override
-                            protected void beforeHookedMethod(MethodHookParam param) {
-                                try {
-                                    View v = (View) param.args[0];
-                                    if (v instanceof android.widget.TextView
-                                            && "重新翻译".contentEquals(
-                                                    ((android.widget.TextView) v).getText())) {
-                                        Object menuObj = findMenuOwner(v);
-                                        if (menuObj == null) return;
-                                        Object vv3r = getField(menuObj, "V1");
+            Class<?> m9d = firstClass(cl, "m9d");
+            if (m9d != null) {
+                // m9d 实现接口 j6b，点击回调方法名可能是 h(Object)。
+                final String[] cbNames = {"h", "b"};
+                boolean hookedM9d = false;
+                for (String cb : cbNames) {
+                    if (HookUtil.hookDeep(m9d, cb, new Class<?>[]{Object.class},
+                            new XC_MethodHook() {
+                                @Override
+                                protected void beforeHookedMethod(MethodHookParam param) {
+                                    try {
+                                        Object item = param.args.length > 0 ? param.args[0] : null;
+                                        if (item == null) return;
+                                        Object idObj = getField(item, "a");
+                                        if (!(idObj instanceof Integer)) return;
+                                        int id = ((Integer) idObj).intValue();
+                                        if (id != MENU_SHOW_ORIGINAL && id != MENU_SHOW_TRANSLATED
+                                                && id != MENU_RETRANSLATE) {
+                                            return;
+                                        }
+                                        // 菜单对象在 m9d.b 字段里（构造器第 2 参），或被点 item 无菜单引用时退回走 menu owner 查找。
+                                        Object menuObj = getField(param.thisObject, "b");
+                                        if (menuObj == null || clsMenuView == null
+                                                || !clsMenuView.isInstance(menuObj)) {
+                                            menuObj = null;
+                                        }
+                                        Object vv3r = menuObj == null ? null : getField(menuObj, "V1");
                                         Object msgIdr = vv3r == null ? null : getField(vv3r, "b");
                                         String keyr = msgIdr == null ? null : messageKey(msgIdr);
-                                        retranslate(menuObj, vv3r, msgIdr, keyr, storeFor(menuObj));
+                                        if (id == MENU_RETRANSLATE) {
+                                            retranslate(menuObj, vv3r, msgIdr, keyr, storeFor(menuObj));
+                                        } else {
+                                            toggleTranslation(menuObj, vv3r, msgIdr, keyr, id);
+                                        }
                                         param.setResult(null);
+                                    } catch (Throwable t) {
+                                        XposedBridge.log(TAG + " m9d click hook error: " + t);
                                     }
-                                } catch (Throwable t) {
-                                    XposedBridge.log(TAG + " wg2 onClick hook error: " + t);
                                 }
-                            }
-                        });
+                            })) {
+                        hookedM9d = true;
+                        break;
+                    }
+                }
+                XposedBridge.log(TAG + " m9d click hook " + (hookedM9d ? "installed" : "NOT installed"));
             }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + " wg2 hook install fail: " + t);
+            XposedBridge.log(TAG + " m9d hook install fail: " + t);
         }
 
         Class<?> clsXt3 = firstClass(cl, "ow3", "xt3");
@@ -1802,7 +1904,15 @@ public class MessageHook {
     }
 
     private static Object makeMenuItem(int id, int icon, int color, CharSequence label, Context ctx) {
-        // 优先：新版 b96 构造器
+        // 26.12.01 菜单项：hb6(int id, String label, int icon)
+        try {
+            Class<?> hb6 = Class.forName("hb6", false, zaloCl);
+            java.lang.reflect.Constructor<?> ctor = hb6.getConstructor(
+                    int.class, String.class, int.class);
+            return ctor.newInstance(id, label == null ? "" : label.toString(), icon);
+        } catch (Throwable ignored) {
+        }
+        // 旧版 b96 构造器
         try {
             Class<?> b96 = Class.forName("b96", false, zaloCl);
             java.lang.reflect.Constructor<?> ctor = b96.getConstructor(
@@ -1831,9 +1941,6 @@ public class MessageHook {
     }
 
     private static void onBeforeMenuRender(XC_MethodHook.MethodHookParam param) throws Exception {
-        if (mU56b == null) {
-            return;
-        }
         Object menu = param.thisObject;
         if (menusDone.containsKey(menu)) {
             return;
@@ -1846,17 +1953,21 @@ public class MessageHook {
         if (text == null || text.length() == 0) {
             return;
         }
-        Object o3 = getField(vv3, "o3");
+        // hasTranslation 同时识别 26.12.01 的 h04.n3 与旧版 o3 注入。
         boolean shown = hasTranslation(vv3);
         Context menuCtx = null;
         try { menuCtx = (Context) callMethod(menu, "getContext"); } catch (Throwable ignored) {}
         List<Object> items = new ArrayList<Object>();
-        if (o3 != null) {
+        if (shown) {
             // 显示布局已改为“原文在上、译文在下”：译文显示中 -> 给“隐藏译文”
-            // （点后 o3.c=false，只显示原文）；被隐藏 -> 给“显示译文”。
-            int id = shown ? MENU_SHOW_ORIGINAL : MENU_SHOW_TRANSLATED;
-            String label = shown ? "隐藏译文" : "显示译文";
-            Object item = makeMenuItem(id, iconTranslate, colorB60, label, menuCtx);
+            // （点后 gmg.c=false 或 o3.c=false，只显示原文）。
+            Object item = makeMenuItem(MENU_SHOW_ORIGINAL, iconTranslate, colorB60, "隐藏译文", menuCtx);
+            if (item != null) {
+                items.add(item);
+            }
+        } else {
+            // 无译文时给“重新翻译”，点后强制走一次翻译。
+            Object item = makeMenuItem(MENU_RETRANSLATE, iconTranslate, colorB60, "重新翻译", menuCtx);
             if (item != null) {
                 items.add(item);
             }
@@ -1893,10 +2004,8 @@ public class MessageHook {
             return true;
         }
         if (id == MENU_SHOW_ORIGINAL) {
-            Object o3 = getField(vv3, "o3");
-            if (o3 != null) {
-                setField(o3, "c", Boolean.FALSE);
-            }
+            // 隐藏译文：26.12.01 走 n3.c=false（gmg），旧版走 o3.c=false。
+            setTranslationShown(vv3, false);
             if (st != null && key != null) {
                 st.setHidden(key, true);
             }
@@ -1904,10 +2013,7 @@ public class MessageHook {
             return true;
         }
         if (id == MENU_SHOW_TRANSLATED) {
-            Object o3 = getField(vv3, "o3");
-            if (o3 != null) {
-                setField(o3, "c", Boolean.TRUE);
-            }
+            setTranslationShown(vv3, true);
             if (st != null && key != null) {
                 st.setHidden(key, false);
             }
@@ -1915,6 +2021,58 @@ public class MessageHook {
             return true;
         }
         return true;
+    }
+
+    /** 设置译文显示/隐藏。26.12.01（injectedFallback 模式）：译文拼在 f 里，
+     *  隐藏 = 还原 f 为纯原文；显示 = 重新拼回原文\n译文。旧版：o3.c 开关。 */
+    private static void setTranslationShown(Object vv3, boolean show) throws Exception {
+        if (injectedFallback.containsKey(vv3)) {
+            if (!show) {
+                String pure = origByVv3.get(vv3);
+                if (pure == null) {
+                    String cur = (String) getField(vv3, "f");
+                    pure = (cur == null) ? "" : cur;
+                    int nl = cur == null ? -1 : cur.indexOf('\n');
+                    if (nl > 0) pure = cur.substring(0, nl);
+                    origByVv3.put(vv3, pure);
+                }
+                setField(vv3, "f", pure);
+                injectedFallback.remove(vv3); // 隐藏后视为无译文，菜单下次给「重新翻译」
+            }
+            // show=true 时：injectedFallback 已在，译文本就在 f 里，无需处理。
+            return;
+        }
+        Object n3 = getField(vv3, "n3");
+        if (n3 != null) {
+            setField(n3, "c", Boolean.valueOf(show));
+            return;
+        }
+        Object o3 = getField(vv3, "o3");
+        if (o3 != null) {
+            setField(o3, "c", Boolean.valueOf(show));
+        }
+    }
+
+    /** 菜单点击「显示/隐藏译文」的统一处理（供 m9d 点击 hook 调用）。 */
+    private static void toggleTranslation(Object menu, Object vv3, Object msgId,
+            String key, int id) throws Exception {
+        if (vv3 == null) {
+            return;
+        }
+        TranslateStore st = storeFor(menu);
+        if (id == MENU_SHOW_ORIGINAL) {
+            setTranslationShown(vv3, false);
+            if (st != null && key != null) {
+                st.setHidden(key, true);
+            }
+            rebindChat(menu);
+        } else if (id == MENU_SHOW_TRANSLATED) {
+            setTranslationShown(vv3, true);
+            if (st != null && key != null) {
+                st.setHidden(key, false);
+            }
+            rebindChat(menu);
+        }
     }
 
     /** 让列表重绑可见行（切换原文/译文后刷新显示）。 */
@@ -2013,8 +2171,10 @@ public class MessageHook {
                 }
                 injectedFallback.remove(vv3);
             }
-            // 原生槽位模式：清掉 o3，setMessage 时 hasTranslation=false 才会重翻
+            // 原生槽位模式：清掉 o3（旧版）与 n3（26.12.01 的 gmg），
+            // 这样 setMessage 时 hasTranslation=false 才会重翻。
             setField(vv3, "o3", null);
+            setField(vv3, "n3", null);
             if (st != null && orig != null) {
                 st.removeCached(orig, "auto", target);
                 st.setHidden(key, false);
