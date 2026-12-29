@@ -2035,8 +2035,12 @@ st.installDomGuard=function(){
         if(bigChange)scheduleBurstScan();
       });
       mo.observe(document.body,{childList:true,subtree:true,characterData:true});
-      setInterval(function(){scanRecent(80);},700);
-      setInterval(function(){st._saveDiagLS();},3000);
+      var evScanTimer=null;
+      function scheduleEventScan(){
+        if(evScanTimer)return;
+        evScanTimer=setTimeout(function(){evScanTimer=null;try{scanRecent(80);}catch(e){}try{st._saveDiagLS();}catch(e){}},250);
+      }
+      try{document.addEventListener("click",scheduleEventScan,true);document.addEventListener("scroll",scheduleEventScan,true);}catch(e){}
     }
     startObs();
   }catch(e){}

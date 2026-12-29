@@ -1,6 +1,6 @@
 # PC 支线交接文档（Zalo PC 汉化）
 
-> 最后更新：2026-11-17（适配 Zalo 26.11.12；脚本全面去硬编码 + 新增 `auto_patch.py` 自动重打 + `watch_zh.vbs` 开机守护，更新后无需人工干预）
+> 最后更新：2026-12-29（适配 Zalo PC **26.12.20** + 翻译注入 **`v1.0.25`** + 全事件驱动 **`fast-recall v10`** 撤回追溯，并集成进 `auto_patch.py` 自动补丁链）
 > 用途：供任何 AI 无缝接手 PC 支线。**接手 PC 相关任务必须先读本文件。**
 > 安卓主线的交接文档是仓库根目录的 `PROJECT_STATE.md`；两条支线互不干扰。
 > 远端：本目录内容发布在 https://github.com/guoxpeng/zalo-cn 的 **`pc-zh` 分支**（独立历史，orphan 分支，与安卓版 `main` 分支互不相干）。
@@ -28,13 +28,13 @@
 
 | 项 | 值 |
 |---|---|
-| 目标应用 | Zalo PC **26.11.12**，安装于 `C:\Users\laogu\AppData\Local\Programs\Zalo\Zalo-26.11.12`（历史版本 26.10.20 / 26.9.10 仍在，已弃用） |
-| 成品 | `zalopc/work/dist_v2/app_zh.asar`（**180.7 MB**，13,231 文件，70 原生文件 unpacked 字节级一致） |
-| 已安装 | `…\Zalo-26.11.12\resources\app.asar` 已替换为汉化版，8 进程正常运行（2026-11-17） |
-| 词库覆盖 | 字典 **6475/6475 全汉化**（0 保留）；内嵌 `{en,vi}` 对象 vi 侧 1267 处替换（7 个文件） |
-| 原版备份 | 同目录 `resources\app.asar.bak.26.11.12_20261117_095310`（原版 SHA1 `286af4f8…`，与 update_meta.json 一致） |
-| 翻译资产 | `trans_cache.json`（本版新增仅 77 条联网翻译；其余全部缓存/种子命中）、`zh_dict.json`、`zh_text.json`、`overrides.json` |
-| 自动化 | `work/auto_patch.py`（检测+重打+替换引擎）、`watch_zh.vbs`（开机守护，10 分钟一检）、Startup 自启项 `Zalo汉化守护.vbs` |
+| 目标应用 | Zalo PC **26.12.20**，安装于 `D:\Zalo\Zalo-26.12.20`（`auto_patch.py` 自动探测 `D:/Zalo` / `%LOCALAPPDATA%/Programs/Zalo` / `E:/Zalo`；历史版本 `26.12.10` 仍在） |
+| 成品 | `zalopc/work/dist_v2/app_zh_translate_only.asar`（`160,961,858 B`，SHA1 `48e0a1f3432b…`，含汉化 + 翻译 `v1.0.25` + 撤回追溯 `v10`） |
+| 已安装 | `D:\Zalo\Zalo-26.12.20\resources\app.asar` 已替换，`auto_patch.py --check` 返回 `汉化=True 翻译注入=True 撤回追溯=True`（8 进程 + 辅助进程正常运行，2026-12-29） |
+| 词库覆盖 | 字典 **6496/6496**（仅 `STR_ABOUT_DES_1 = "VNG Online"` 保留原文） |
+| 原版备份 | 同目录保留最近 2 份：`app.asar.bak.26.12.20_20261228_172707`（官方原版）与 `app.asar.bak.26.12.20_20261229_195902`（补撤回前） |
+| 翻译/防撤回 | `zalocn-translate.js v1.0.25`（全事件驱动、国内 API 优先 + MyMemory/Google 兜底）；`07_selftest.py` + `09_port_fast_recall_v10.py`（已移除 `setInterval` 轮询，改为 `MutationObserver` + 点击/滚动触发；`auto_patch.py` 动态匹配混淆变量名） |
+| 自动化 | `work/auto_patch.py`（检测汉化/翻译/撤回追溯三项标记→增量或全流程重打→`node --check` 校验→原子替换→同步 SHA1→启动冒烟检测）、`watch_zh.vbs`（开机守护） |
 | 远端 | `guoxpeng/zalo-cn` 分支 **`pc-zh`**（orphan 独立历史，main 未动；本目录即独立 git 仓库，改动后 `git push origin pc-zh:pc-zh` 即可更新） |
 
 **汉化状态检测机制**：读 app.asar 二进制统计 `text:"中文"` / `text:"Tiếng Việt"` 出现次数。

@@ -1,4 +1,4 @@
-// Zalo PC 翻译注入 v1.0.17 — 听（收消息自动翻）+ 说（译按钮）+ 设置面板
+// Zalo PC 翻译注入 v1.0.25 — 听（收消息自动翻）+ 说（译按钮）+ 设置面板（全事件驱动）
 // 注入方式：index.html 与 compact-app.html 里加 <script src="zalocn-translate.js">
 // （v1.0.1：主窗口加载 index.html，只注 compact-app 的话主窗口不加载）
 // v1.0.2：按钮持久化（切换会话重装）、观察器重挂、翻译失败重试 3 次后显示提示

@@ -2291,6 +2291,18 @@ def patch_bundle(path, dry_run=False):
                 s = s.replace(anchor, rep)
                 changed += n
                 print('    hook<-%s x%d (wrapped%s)' % (new_tag, n, ' + guard-unlocked' if has_guard else ''))
+            elif key == 'lazy/main-startup.*.js':
+                pat = re.compile(r'([A-Za-z_$][\w$]*\.default\.convertToRecalled\(' + re.escape(var) + r'\)),' + re.escape(var) + r'\.msgType=rt\.MSG_UNDO,' + re.escape(var) + r'\.originMsgType="chat\.undo"')
+                m = pat.search(s)
+                if m:
+                    dyn_anchor = m.group(0)
+                    dyn_conv = m.group(1)
+                    rep = build_replacement(dyn_anchor, dyn_conv, var, old_tag, new_tag, has_guard, is_compact)
+                    s = s[:m.start()] + rep + s[m.end():]
+                    changed += 1
+                    print('    hook<-%s x1 (dynamic %s)' % (new_tag, dyn_conv))
+                else:
+                    print('    WARN hook anchor missing:', new_tag)
             else:
                 print('    WARN hook anchor missing:', new_tag)
 

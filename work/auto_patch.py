@@ -51,8 +51,17 @@ DIST = os.path.join(HERE, "dist_v2")
 LOG = os.path.join(HERE, "auto_patch.log")
 STATE = os.path.join(HERE, "auto_patch_state.json")
 
-INSTALL_ROOT = (os.environ.get("ZALOPC_INSTALL_ROOT")
-                or r"C:/Users/laogu/AppData/Local/Programs/Zalo")
+def _detect_install_root():
+    env_root = os.environ.get("ZALOPC_INSTALL_ROOT")
+    if env_root:
+        return env_root
+    for cand in (r"D:/Zalo", os.path.expandvars(r"%LOCALAPPDATA%/Programs/Zalo"), r"E:/Zalo"):
+        if cand and glob.glob(os.path.join(cand, "Zalo-*", "resources", "app.asar")):
+            return cand
+    return r"D:/Zalo"
+
+
+INSTALL_ROOT = _detect_install_root()
 # 语言菜单标签可能以 UTF-8 明文或 JS 转义（\uXXXX）两种形式出现：
 # 26.11.12 是明文，26.11.20 起改成了转义，两种都认，避免新版检测失准。
 MARK_HAN = [b'text:"\xe4\xb8\xad\xe6\x96\x87"',            # text:"中文"
@@ -78,6 +87,8 @@ TRANSLATE_API_HOSTS = [
     "https://clients5.google.com",
 ]
 TRANSLATE_API_HOST = TRANSLATE_API_HOSTS[0]
+RECALL_MARK = "__ZH_FASTRECALL_V10__"
+RECALL_DB_MARK = "__zht_recall_db__"
 PY = sys.executable
 
 
@@ -267,8 +278,169 @@ def npx_env():
     return npx, env
 
 
+def has_recall(asar_path, chunk_bytes=8 * 1024 * 1024):
+    """检测 asar 是否已带 fast-recall v10 撤回追溯补丁。"""
+    m1 = RECALL_MARK.encode()
+    m2 = RECALL_DB_MARK.encode()
+    found1 = found2 = False
+    tail = b""
+    with open(asar_path, "rb") as f:
+        while True:
+            buf = f.read(chunk_bytes)
+            if not buf:
+                break
+            data = tail + buf
+            if not found1 and m1 in data:
+                found1 = True
+            if not found2 and m2 in data:
+                found2 = True
+            if found1 and found2:
+                return True
+            tail = data[-256:]
+    return False
+
+
+def _load_recall_lib():
+    p07 = os.path.join(HERE, "07_selftest.py")
+    if not os.path.isfile(p07):
+        return None
+    src07 = open(p07, encoding="utf-8").read()
+    src07 = src07.replace('sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")', '')
+    src07 = src07.replace('if __name__ == "__main__":\n    main()', '')
+    ns = {"__file__": p07, "__name__": "_st_lib"}
+    exec(compile(src07, p07, "exec"), ns)
+    return ns
+
+
+def _snap_call(var, tag, is_compact):
+    if is_compact:
+        return 'globalThis.__ZH_SNAP__&&globalThis.__ZH_SNAP__(' + var + ',"' + tag + '")'
+    return 'globalThis.__ZH_SELFTEST__&&globalThis.__ZH_SELFTEST__.snap(' + var + ',"' + tag + '")'
+
+
+def _recover_v10(var, tag, fallback=None):
+    fb = ("else{" + fallback + "}") if fallback else ""
+    return ('function(){var Z=globalThis.__ZH_SELFTEST__;'
+            'if(Z&&Z.recover){Z.recover(' + var + ',"' + tag + '")}' + fb + '}()')
+
+
+def inject_recall(tree_dir):
+    """往已解包树注入事件驱动 fast-recall v10（动态适配混淆变量名，跨 26.x 版本）。
+    若目录缺少 07_selftest.py 则跳过（兼容极简安装）。"""
+    ns = _load_recall_lib()
+    if ns is None:
+        log("未找到 07_selftest.py，跳过撤回追溯注入。")
+        return False
+    pc_dist = os.path.join(tree_dir, "pc-dist")
+    compacts = sorted(glob.glob(os.path.join(pc_dist, "compact-app-pc.*.js")))
+    workers = sorted(glob.glob(os.path.join(pc_dist, "lazy", "default-login-main-startup-shared-worker.*.js")))
+    startups = sorted(glob.glob(os.path.join(pc_dist, "lazy", "main-startup.*.js")))
+    if not compacts or not workers or not startups:
+        log("WARN: 未找齐 3 个撤回追溯目标 bundle，跳过。")
+        return False
+
+    compact_p, worker_p, startup_p = compacts[0], workers[0], startups[0]
+    hook_put = ns["hook_put"]
+    inject_engine = ns["inject_engine"]
+    panel = ns["PANEL"]
+    node_dir = find_node_dir()
+    node_exe = os.path.join(node_dir, "node.exe") if os.name == "nt" else "node"
+    if not os.path.isfile(node_exe):
+        node_exe = shutil.which("node") or "node"
+
+    compact_shim = (
+        '(function(){if(globalThis.__ZH_SNAP__)return;'
+        'var Q=[];globalThis.__ZH_SNAP_Q__=Q;'
+        'globalThis.__ZH_SNAP__=function(m,tag){try{'
+        'if(globalThis.__ZH_SELFTEST__&&globalThis.__ZH_SELFTEST__.snap){globalThis.__ZH_SELFTEST__.snap(m,tag);return;}'
+        'if(m&&m.msgId!==undefined){Q.push({id:String(m.msgId),f:String(m.fromUid||""),d:String(m.sendDttm||""),t:m.msgType,m:m.message,tag:tag,ts:Date.now()});if(Q.length>200)Q.shift();}'
+        '}catch(e){}};})();\n'
+    )
+
+    def _patch_compact(path):
+        s = open(path, encoding="utf-8", newline="").read()
+        if RECALL_MARK in s:
+            log("compact 已含 fast-recall v10，跳过。")
+            return
+        head = '__SCRIPT_TYPE__="renderer",'
+        if not s.startswith(head):
+            raise RuntimeError("compact 开头不符: " + s[:40])
+        hits = {}
+        # C1: undoMessages cache layer
+        p_c1 = re.compile(r'([A-Za-z_$][\w$]*\.default\.convertToRecalled\(e\)),e\.msgType=n\.msgType,e\.v=n\.v,([A-Za-z_$][\w$]*=e\.sendDttm)')
+        s, n = p_c1.subn(lambda m: '(' + _snap_call('e', 'C1', True) + ',' + m.group(1) + '),' + _recover_v10('e', 'C1', 'e.msgType=n.msgType') + ',e.v=n.v,' + m.group(2), s)
+        hits["C1"] = n
+        # D: mergeUndo / mergeUndoMulti
+        p_d = re.compile(r'"0"!==n\.fromUid&&\(n=([A-Za-z_$][\w$]*\.default\.convertToRecalled\(n\))\)')
+        s, n = p_d.subn(lambda m: '"0"!==n.fromUid&&(n=(' + _snap_call('n', 'D', True) + ',' + m.group(1) + '),' + _recover_v10('n', 'D') + ')', s)
+        hits["D"] = n
+        # E: local undo
+        p_e = re.compile(r'"0"!==([A-Za-z_$][\w$]*)\.fromUid&&\(\1=([A-Za-z_$][\w$]*\.default\.convertToRecalled\(\1\))\)')
+        def _repl_e(m):
+            v = m.group(1)
+            if v == "n":
+                return m.group(0)
+            return '"0"!==' + v + '.fromUid&&(' + v + '=(' + _snap_call(v, 'E', True) + ',' + m.group(2) + '),' + _recover_v10(v, 'E') + ')'
+        s, n = p_e.subn(_repl_e, s)
+        hits["E"] = n
+        if hits["C1"] < 1 or hits["D"] < 1:
+            raise RuntimeError("compact 撤回 hook 命中异常: %s" % hits)
+        s, nput = hook_put(s)
+        eng = ns["ENGINE"].replace("__BID__", "compact").strip().rstrip(";")
+        shim = compact_shim.strip().rstrip(";")
+        body = s[len(head):]
+        s = head + shim + "," + eng + "," + body + "\n;" + panel + "\n// " + RECALL_MARK + "\n"
+        open(path, "w", encoding="utf-8", newline="").write(s)
+        log("compact 撤回追溯 v10 注入完成: %s put=%d" % (hits, nput))
+
+    def _patch_worker(path):
+        s = open(path, encoding="utf-8", newline="").read()
+        if RECALL_MARK in s:
+            log("worker 已含 fast-recall v10，跳过。")
+            return
+        idx = [0]
+        pat = re.compile(r'([A-Za-z_$][\w$]*\.default\.convertToRecalled\((\w+)\))')
+        def _repl(m):
+            idx[0] += 1
+            tag = "W%d" % idx[0]
+            var = m.group(2)
+            return '(' + _snap_call(var, tag, False) + ',' + m.group(1) + '),' + _recover_v10(var, tag)
+        s = pat.sub(_repl, s)
+        s, nput = hook_put(s)
+        s = inject_engine(s, "worker") + "\n// " + RECALL_MARK + "\n"
+        open(path, "w", encoding="utf-8", newline="").write(s)
+        log("worker 撤回追溯 v10 注入完成: hooks=%d put=%d" % (idx[0], nput))
+
+    def _patch_startup(path):
+        s = open(path, encoding="utf-8", newline="").read()
+        if RECALL_MARK in s:
+            log("startup 已含 fast-recall v10，跳过。")
+            return
+        pat = re.compile(r'(case"recall":[^;]{0,600}?)([A-Za-z_$][\w$]*\.default\.convertToRecalled\(([A-Za-z_$][\w$]*)\))([^;]*?)(;break;)')
+        m = pat.search(s)
+        if not m:
+            raise RuntimeError("startup case\"recall\" 锚点未匹配")
+        var = m.group(3)
+        rep = m.group(1) + '(' + _snap_call(var, 'M', False) + ',' + m.group(2) + ')' + m.group(4) + ',' + _recover_v10(var, 'M') + m.group(5)
+        s = s[:m.start()] + rep + s[m.end():]
+        s = inject_engine(s, "startup") + "\n// " + RECALL_MARK + "\n"
+        open(path, "w", encoding="utf-8", newline="").write(s)
+        log("startup 撤回追溯 v10 注入完成: var=%s" % var)
+
+    _patch_compact(compact_p)
+    _patch_worker(worker_p)
+    _patch_startup(startup_p)
+
+    for p in (compact_p, worker_p, startup_p):
+        r = subprocess.run([node_exe, "--check", p], capture_output=True, timeout=120)
+        if r.returncode != 0:
+            raise RuntimeError("node --check 失败 %s: %s" % (os.path.basename(p), dec(r.stderr)[-400:]))
+    log("撤回追溯 v10 三个 bundle 语法校验通过。")
+    return True
+
+
 def build_translate_only(resources):
-    """已汉化但缺翻译注入时：解包已装 asar -> 只注入翻译 -> 重打包。
+    """已汉化但缺翻译注入或撤回追溯时：解包已装 asar -> 补注入 -> 重打包。
     不跑 01/02/03/05（词库已是汉化好的，动它会坏数据）。
     返回新 asar 路径。"""
     orig_asar = os.path.join(resources, "app.asar")
@@ -277,20 +449,23 @@ def build_translate_only(resources):
     out_asar = os.path.join(HERE, "dist_v2", "app_zh_translate_only.asar")
     wipe_dir(tmpdir)
     os.makedirs(os.path.dirname(out_asar), exist_ok=True)
-    log("=== 翻译单补丁：解包已装 asar ===")
+    log("=== 增量补丁：解包已装 asar ===")
     run_cmd([npx, "--yes", "@electron/asar", "extract", orig_asar, tmpdir],
-            env=env, timeout=900, label="asar extract (translate-only)")
+            env=env, timeout=900, label="asar extract (incremental)")
     inject_translate(tmpdir)
-    log("=== 翻译单补丁：重打包 ===")
+    inject_recall(tmpdir)
+    log("=== 增量补丁：重打包 ===")
     run_cmd([npx, "--yes", "@electron/asar", "pack", tmpdir, out_asar,
              "--unpack", "**/native/**"],
-            env=env, timeout=1200, label="asar pack (translate-only)")
+            env=env, timeout=1200, label="asar pack (incremental)")
     wipe_dir(tmpdir)
     if not os.path.isfile(out_asar):
-        raise RuntimeError("翻译单补丁未产出 asar")
+        raise RuntimeError("增量补丁未产出 asar")
     if not has_translate(out_asar):
         raise RuntimeError("新包翻译标记缺失，拒绝替换")
-    log("翻译单补丁生成: %s (%d bytes)" % (out_asar, os.path.getsize(out_asar)))
+    if os.path.isfile(os.path.join(HERE, "07_selftest.py")) and not has_recall(out_asar):
+        raise RuntimeError("新包撤回追溯 v10 标记缺失，拒绝替换")
+    log("增量补丁生成: %s (%d bytes)" % (out_asar, os.path.getsize(out_asar)))
     return out_asar
 
 
@@ -426,6 +601,7 @@ def run_pipeline(resources):
 
     log("=== 6/7 翻译注入（进 build_app，随 04 一起打包） ===")
     inject_translate(BUILD)
+    inject_recall(BUILD)
 
     log("=== 7/7 打包 + 字节校验 (04) ===")
     wipe_dir(DIST)
@@ -538,6 +714,8 @@ def install_patch(version, resources, new_asar):
     sync_update_meta_sha1(resources, new_asar)
 
     start_zalo(resources)
+    if os.environ.get("ZALOPC_NO_START") == "1":
+        return True
 
     # 启动冒烟检查：20 秒内没有 Zalo 进程，说明新包或 fuse 有问题，
     # 自动回滚到备份，避免用户开机后 Zalo 直接打不开。
@@ -604,6 +782,7 @@ def main():
     asar = os.path.join(resources, "app.asar")
     done, info = is_hanhua(asar)
     has_tr = has_translate(asar)
+    has_rec = has_recall(asar)
     prev = {}
     try:
         prev = json.load(open(STATE, encoding="utf-8"))
@@ -624,20 +803,22 @@ def main():
         "resources": resources,
         "hanhua": done,
         "translate": has_tr,
+        "recall": has_rec,
         "detail": info,
         "zalo_running": zalo_running(),
         "time": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
-    log("检测: v%s 汉化=%s 翻译注入=%s 标记(中=%d/越=%d) Zalo运行=%s" %
-        (version, done, has_tr, info["han_marks"], info["vie_marks"],
+    log("检测: v%s 汉化=%s 翻译注入=%s 撤回追溯=%s 标记(中=%d/越=%d) Zalo运行=%s" %
+        (version, done, has_tr, has_rec, info["han_marks"], info["vie_marks"],
          status["zalo_running"]))
 
     if check_only:
         print("STATUS_JSON=" + json.dumps(status, ensure_ascii=False))
         return 0
 
-    if done and has_tr and not force:
-        log("最新版本已汉化且已带翻译注入，无需操作。")
+    need_recall = os.path.isfile(os.path.join(HERE, "07_selftest.py")) and not has_rec
+    if done and has_tr and not need_recall and not force:
+        log("最新版本已汉化且已带翻译注入与撤回追溯，无需操作。")
         write_state(dict(status, action="noop"))
         return 0
 
@@ -674,7 +855,9 @@ def main():
                                    (ninfo["han_marks"], ninfo["vie_marks"]))
             if not has_translate(new_asar):
                 raise RuntimeError("新包翻译标记缺失，拒绝替换")
-            log("新包校验: 中=%d/越=%d 翻译注入=是 OK" %
+            if os.path.isfile(os.path.join(HERE, "07_selftest.py")) and not has_recall(new_asar):
+                raise RuntimeError("新包撤回追溯 v10 标记缺失，拒绝替换")
+            log("新包校验: 中=%d/越=%d 翻译注入=是 撤回追溯=是 OK" %
                 (ninfo["han_marks"], ninfo["vie_marks"]))
             installed = install_patch(version, resources, new_asar)
             if installed:
@@ -688,8 +871,8 @@ def main():
             write_state(dict(status, action="failed", error=str(e)))
             return 1
 
-    # 已汉化但缺翻译注入：只补翻译，不动词库
-    log("已汉化但缺翻译注入，只补翻译（版本 %s）" % version)
+    # 已汉化但缺翻译注入或撤回追溯：增量补齐，不动词库
+    log("已汉化但缺翻译注入或撤回追溯，执行增量补丁（版本 %s）" % version)
     try:
         new_asar = build_translate_only(resources)
         installed = install_patch(version, resources, new_asar)
