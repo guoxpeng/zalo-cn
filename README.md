@@ -4,9 +4,9 @@
 
 [![Build APK](https://github.com/guoxpeng/zalo-cn/actions/workflows/build.yml/badge.svg)](https://github.com/guoxpeng/zalo-cn/actions/workflows/build.yml)
 
-**当前版本：v3.0.12**（完整变更见 [RELEASE_NOTES_v3.0.12.md](RELEASE_NOTES_v3.0.12.md)）
+**当前版本：v3.0.40**（完整变更见 [RELEASE_NOTES_v3.0.40.md](RELEASE_NOTES_v3.0.40.md)）
 
-> ⚠️ **Zalo 26.12.01 适配说明**：26.12.01 起 Zalo 内部混淆名再次大改（消息对象 `ry3/vv3` → `h04`，译文槽 `mdg/p7g` → `gmg`(挂在 `h04.n3`) + `bmg`(挂在 `h04.o3`)，菜单项 `b96` → `hb6`，菜单渲染 `G6()` → `H6()`，点击分发 → `m9d.h(hb6)`）。**关键差异**：26.12.01 的 Zalo 原生翻译渲染带了「由 Zalo AI 翻译 · 更改语言」品牌标签，会破坏模块「原文在上、译文在下、无标签」的紧凑双行效果。因此本仓库在 26.12.01 上改用**气泡内双行**注入（译文直接拼进 `h04.f`，气泡自绘成两行纯文本），**不触发 Zalo 原生翻译**；26.11.x 及更早仍走旧 `o3` 槽位。自动翻译 / 点消息重翻 / 长按菜单「隐藏译文·重新翻译」均可正常工作。
+> ⚠️ **Zalo 26.12.02.r1 适配与架构说明**：已适配最新 Zalo `26.12.02.r1`（消息类 `j84`、布局上下文 `w64`、静态工厂 `d0,s5`）。源码已重构为分层单 DEX 架构（`com.translationcore` 共享核心 + `com.translationandroid` 网络/IPC/桥接客户端 + `com.zalocn.controller` 控制器）。
 
 ## 功能
 
@@ -19,29 +19,20 @@
 - **提示词模板**：每个大模型模板独立保存 API 数据，提示词全局共用。
 - **设置面板**：分区卡片、跟随系统暗色模式、改动自动保存。
 
-## 撤回消息显示原文（v3.0.12 新增）
+## 撤回消息显示原文（v3.0.40 升级为本地持久层防撤回）
 
-### 效果
+### 效果与安全性
 
-对方撤回一条消息后，原本只显示一句「消息被撤回」。本模块能在撤回提示下方还原出**原文**，用**淡黄色**区分；气泡的边框、圆角、背景、字号、行距与普通消息**完全一致**，普通消息**不会**被添加任何额外抬头或特效。
+对方撤回一条新到达的消息后，在撤回提示下方直接显示被撤回的原文（浅色模式 `#B45309`、深色模式 `#FFD166`）。**纯本地 SQLite 拦截，不改任何网络请求、不发假包、不改已读状态**，服务端无感，不影响账号安全。
 
-### 原理（基于 Zalo 内部结构的实测结论）
+### 原理
 
-对方撤回一条消息后，Zalo 的会话库里会留下**两行**：
+Zalo 撤回消息是**原地更新** `ChatContent` 行：`MsgType` 改为 `36`、`MsgContent` 清空、`CliMsgId` 保持不变。本模块同时在两层保护：
 
-| 行 | `rowid` | `MsgType` | `MsgContent` |
-|---|---|---|---|
-| 原消息行 | `N` | 0（文本） | **原文完整保留** |
-| 撤回事件行 | `N+1` | 36（撤回提示） | 空 |
+1. **本地 SQLite 持久层拦截**（`RecallOriginal.installDbAntiRecall`）：Hook `SQLiteDatabase.updateWithOnConflict` / `insertWithOnConflict` / `execSQL`，在 `ChatContent` 被更新为 `MsgType=36` 清空正文前读取原文，单条撤回原地保留 `MsgContent`，并同步写入内存缓存与 `archive.db`（兼容批量撤回）。
+2. **精确键回查与存档**：按自身 `threadId|cliMsgId` 匹配，同时通过 `j84` 构造函数与静态工厂 `d0,s5` 捕获新消息；跨进程回查采用带 Android 14 身份共享的有序广播 `sendOrderedBroadcastWithIdentity`。
 
-由此得到两条可靠结论：
-
-1. **被撤回的标记是 `MsgType=36`**（撤回事件行），不是 `MsgStatus`。
-2. **撤回行的 `rowid` 恒等于被撤回消息的 `rowid + 1`** —— 按 `rowid-1` 就能精确取回原文，不靠猜测、不依赖消息到达时机。
-
-取原文时会额外过滤 `SenderId <> 我的uid`，确保「自己撤回自己」时不会显示不相干的消息。
-
-> ⚠️ **一个容易踩的坑**：`MsgStatus` 的真实含义是 **3 = 自己发的、4 = 对方发来的**（见 Zalo 内部 `ry3` 对该字段的赋值逻辑），**与「被撤回」无关**。用 `MsgStatus==4` 当判据会误判成「对方发来的所有文本消息」，导致每条对方消息下面都多出一份淡黄原文。本模块已修正为按 `MsgType==36` 判定。
+> 历史未归档且已被 Zalo 清空（`MsgContent` 为 0 字节）的旧撤回消息本地已无原文，无法凭空恢复；升级后新产生的撤回消息均可保留查阅。
 
 ### 启动自检
 
@@ -90,13 +81,16 @@ GitHub Actions 已配置：**每次 push 到 main 都会自动构建并上传 AP
 ## 目录结构
 
 ```
-app/src/main/java/com/zalocn/   模块源码
-app/src/main/java/de/robv/      Xposed API 编译期 stub（仅 javac 用，不进 dex）
-build/build_module.sh           一键构建
-build/classes_dex_empty.dex     空壳主 dex（Xposed 要求存在）
-data/translations.json          界面汉化词表
-data/src_map_compact.json       源串映射表
-pc/                             PC 端汉化工具链
+app/src/main/java/com/zalocn/             模块源码
+app/src/main/java/com/zalocn/controller/  控制器层
+app/src/main/java/com/translationcore/    跨模块共享核心（路由/缓存/策略）
+app/src/main/java/com/translationandroid/ Android 传输/IPC/讯飞桥接客户端
+app/src/main/java/de/robv/                Xposed API 编译期 stub（仅 javac 用，不进 dex）
+build/build_module.sh                     一键构建
+build/classes_dex_empty.dex               空壳主 dex（Xposed 要求存在）
+data/translations.json                    界面汉化词表
+data/src_map_compact.json                 源串映射表
+pc/                                       PC 端汉化工具链
 ```
 
 ## 已知限制

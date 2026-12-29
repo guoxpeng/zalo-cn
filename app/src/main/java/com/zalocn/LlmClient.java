@@ -1,246 +1,268 @@
 package com.zalocn;
 
-import org.json.JSONArray;
-import org.json.JSONObject;
-
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.ConnectException;
 import java.net.HttpURLConnection;
+import java.net.MalformedURLException;
+import java.net.SocketTimeoutException;
 import java.net.URL;
+import java.net.UnknownHostException;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
-/**
- * 自定义大模型翻译客户端（OpenAI 兼容 /chat/completions 协议）。
- *
- * 只在后台线程调用；任何网络异常都返回 null，由调用方按“不翻译、显示原文”处理，
- * 绝不抛异常、不阻塞 UI、不改动消息内容。
- */
+/* JADX INFO: loaded from: classes2.dex */
 public class LlmClient {
-
+    private static final int CONNECT_TIMEOUT_MS = 6000;
+    private static final int READ_TIMEOUT_MS = 10000;
     static final String TAG = "[ZALO-ZH]";
-
-    /** 最近一次翻译失败的原因（供设置页“测试当前 API”显示真实原因，Zalo 进程里不读它）。
-     * LlmClient 从不抛异常，只返回 null；不记原因的话，调用方分不清是配置错、
-     * 网络不通还是 API 报错，只能一律说“配置有误”（之前测试按钮的误判就是这么来的）。 */
     static String lastError = null;
 
-    /** [WXFY同步] 一次翻译调用的超时（毫秒）：连接 6 秒、读取 12 秒（缩短避免长时间卡"翻译中"）。 */
-    private static final int CONNECT_TIMEOUT_MS = 6000;
-    private static final int READ_TIMEOUT_MS = 12000;
-
-    /**
-     * 翻译一段文本。
-     *
-     * @param cfg      配置（地址/密钥/模型）
-     * @param text     待翻译原文
-     * @param fromLang 原文语言（"vi" 越南语 / "zh" 中文 / "auto" 自动识别，接收翻译用）
-     * @param toLang   目标语言（"zh" 中文 / "vi" 越南语）
-     * @param context  上下文（同一会话最近几条消息原文，供大模型消歧；可为空）
-     * @return 译文；失败返回 null
-     */
-    /** 翻译入口：单次请求。失败重试由 MessageHook 层统一处理，避免多层重试叠加。 */
-    public static String translate(TranslateConfig cfg, String text,
-                                   String fromLang, String toLang, String context) {
-        return translateOnce(cfg, text, fromLang, toLang, context);
+    public static String translate(TranslateConfig translateConfig, String str, String str2, String str3, String str4) {
+        return translateOnce(translateConfig, str, str2, str3, str4);
     }
 
-    /** 单次翻译请求。 */
-    private static String translateOnce(TranslateConfig cfg, String text,
-                                   String fromLang, String toLang, String context) {
-        if (cfg == null || text == null || text.trim().length() == 0) {
+    private static String translateOnce(TranslateConfig translateConfig, String str, String str2, String str3, String str4) {
+        HttpURLConnection httpURLConnection;
+        int i;
+        if (translateConfig == null || str == null || str.trim().length() == 0) {
             return null;
         }
         lastError = null;
-        // 免费网页翻译引擎：不走大模型 API，不用密钥、不读地址/模型。
-        if (cfg.engine != null && !"ai".equals(cfg.engine)) {
-            String r = FreeTranslateClient.translate(cfg.engine, text, fromLang, toLang);
-            if (r == null) {
+        if (translateConfig.engine != null && !"ai".equals(translateConfig.engine)) {
+            String strTranslate = FreeTranslateClient.translate(translateConfig.engine, str, str2, str3);
+            if (strTranslate == null) {
                 lastError = "免费引擎翻译失败，请检查网络";
             }
-            return r;
+            return strTranslate;
         }
-        if (!cfg.hasApi()) {
+        if (!translateConfig.hasApi()) {
             lastError = "未填 API 地址或模型";
             return null;
         }
-        HttpURLConnection conn = null;
         try {
-            String base = cfg.baseUrl;
-            while (base.endsWith("/")) {
-                base = base.substring(0, base.length() - 1);
+            String strSubstring = translateConfig.baseUrl;
+            while (strSubstring.endsWith("/")) {
+                strSubstring = strSubstring.substring(0, strSubstring.length() - 1);
             }
-            URL url = new URL(base + "/chat/completions");
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(READ_TIMEOUT_MS);
-            conn.setRequestMethod("POST");
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/json");
-            // 密钥可空：免密钥的公开 API 不发 Authorization 头（空 Bearer 会被某些服务端拒绝）。
-            if (cfg.apiKey != null && cfg.apiKey.length() > 0) {
-                conn.setRequestProperty("Authorization", "Bearer " + cfg.apiKey);
-            }
-
-            String toName = TranslateConfig.targetLangName(toLang);
-            StringBuilder sys = new StringBuilder();
-            if ("auto".equals(fromLang)) {
-                sys.append("你是一名翻译。自动识别用户给出的消息的语言，")
-                   .append("翻译成").append(toName).append("。");
-            } else {
-                String fromName = TranslateConfig.targetLangName(fromLang);
-                sys.append("你是一名翻译。把用户给出的").append(fromName)
-                   .append("翻译成").append(toName).append("。");
-            }
-            sys.append("只输出" + toName + "译文，绝对不要重复或输出原文，不要解释、不要加引号、")
-               .append("不要补充原文没有的内容；人名、地名、品牌名保留原文；语气保持口语自然。");
-            // 用户自定义提示词（设置页填）：追加到系统提示词后，纠正直译错误
-            // （如地名按越南官方译名）。空 = 不用。
-            if (cfg.customPrompt != null && cfg.customPrompt.trim().length() > 0) {
-                String cp = cfg.customPrompt.trim();
-                // 过滤会与"翻译成目标语言"冲突的格式/方向指令（如"格式 中文-越南语"），
-                // 这类句子会让模型误以为要输出原文语言，导致重复原文。
-                StringBuilder safe = new StringBuilder();
-                for (String seg : cp.split("[。\n；;]")) {
-                    if (seg.contains("中文-越南语") || seg.contains("保留输入的中文原文")
-                            || seg.contains("换行输出") || seg.contains("全局保留")) continue;
-                    if (seg.trim().length() > 0) safe.append(seg.trim()).append("。");
+            httpURLConnection = (HttpURLConnection) new URL(strSubstring + "/chat/completions").openConnection();
+            try {
+                httpURLConnection.setConnectTimeout(CONNECT_TIMEOUT_MS);
+                httpURLConnection.setReadTimeout(READ_TIMEOUT_MS);
+                httpURLConnection.setRequestMethod("POST");
+                httpURLConnection.setDoOutput(true);
+                httpURLConnection.setRequestProperty("Content-Type", "application/json");
+                if (translateConfig.apiKey != null && translateConfig.apiKey.length() > 0) {
+                    httpURLConnection.setRequestProperty("Authorization", "Bearer " + translateConfig.apiKey);
                 }
-                if (safe.length() > 0) {
-                    sys.append("\n另外，请遵守以下翻译要求：\n").append(safe);
+                String strTargetLangName = TranslateConfig.targetLangName(str3);
+                StringBuilder sb = new StringBuilder();
+                if ("auto".equals(str2)) {
+                    sb.append("你是一名翻译。自动识别用户给出的消息的语言，").append("翻译成").append(strTargetLangName).append("。");
+                } else {
+                    sb.append("你是一名翻译。把用户给出的").append(TranslateConfig.targetLangName(str2)).append("翻译成").append(strTargetLangName).append("。");
                 }
-            }
-            StringBuilder user = new StringBuilder();
-            if (context != null && context.length() > 0) {
-                user.append("会话上下文（仅供消歧，不要翻译这部分）：\n").append(context).append("\n\n");
-            }
-            user.append("待翻译：\n").append(text);
-
-            JSONObject body = new JSONObject();
-            body.put("model", cfg.model);
-            body.put("temperature", 0.3);
-            JSONArray messages = new JSONArray();
-            JSONObject m1 = new JSONObject();
-            m1.put("role", "system");
-            m1.put("content", sys.toString());
-            messages.put(m1);
-            JSONObject m2 = new JSONObject();
-            m2.put("role", "user");
-            m2.put("content", user.toString());
-            messages.put(m2);
-            body.put("messages", messages);
-
-            OutputStream os = conn.getOutputStream();
-            os.write(body.toString().getBytes("UTF-8"));
-            os.flush();
-            os.close();
-
-            int code = conn.getResponseCode();
-            InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
-            String resp = readAll(is);
-            if (code < 200 || code >= 300) {
-                ModLog.w(TAG, " LLM HTTP " + code + ": " + safeHead(resp));
-                lastError = classifyHttpError(code, resp, cfg.model);
-                return null;
-            }
-            JSONObject obj = new JSONObject(resp);
-            JSONArray choices = obj.optJSONArray("choices");
-            if (choices == null || choices.length() == 0) {
-                lastError = "API 返回内容为空";
-                return null;
-            }
-            JSONObject msg = choices.optJSONObject(0).optJSONObject("message");
-            if (msg == null) {
-                lastError = "API 返回内容为空";
-                return null;
-            }
-            String out = msg.optString("content", null);
-            if (out == null) {
-                lastError = "API 返回内容为空";
-                return null;
-            }
-            out = out.trim();
-            if (out.length() == 0) {
-                lastError = "API 返回内容为空";
-                return null;
-            }
-            return out;
-        } catch (Throwable t) {
-            ModLog.w(TAG, " LLM translate fail: " + t);
-            lastError = classifyNetworkError(t);
-            return null;
-        } finally {
-            if (conn != null) {
+                sb.append("只输出" + strTargetLangName + "译文，绝对不要重复或输出原文，不要解释、不要加引号、").append("不要补充原文没有的内容；人名、地名、品牌名保留原文；语气保持口语自然。");
+                if (translateConfig.customPrompt != null && translateConfig.customPrompt.trim().length() > 0) {
+                    String strTrim = translateConfig.customPrompt.trim();
+                    StringBuilder sb2 = new StringBuilder();
+                    for (String str5 : strTrim.split("[。\n；;]")) {
+                        if (!str5.contains("中文-越南语") && !str5.contains("保留输入的中文原文") && !str5.contains("换行输出") && !str5.contains("全局保留") && str5.trim().length() > 0) {
+                            sb2.append(str5.trim()).append("。");
+                        }
+                    }
+                    if (sb2.length() > 0) {
+                        sb.append("\n另外，请遵守以下翻译要求：\n").append((CharSequence) sb2);
+                    }
+                }
+                StringBuilder sb3 = new StringBuilder();
+                if (str4 != null && str4.length() > 0) {
+                    sb3.append("会话上下文（仅供消歧，不要翻译这部分）：\n").append(str4).append("\n\n");
+                }
+                sb3.append("待翻译：\n").append(str);
+                JSONObject jSONObject = new JSONObject();
+                jSONObject.put("model", translateConfig.model);
+                jSONObject.put("temperature", 0.3d);
+                jSONObject.put("stream", true);
+                JSONArray jSONArray = new JSONArray();
+                JSONObject jSONObject2 = new JSONObject();
+                jSONObject2.put("role", "system");
+                jSONObject2.put("content", sb.toString());
+                jSONArray.put(jSONObject2);
+                JSONObject jSONObject3 = new JSONObject();
+                jSONObject3.put("role", "user");
+                jSONObject3.put("content", sb3.toString());
+                jSONArray.put(jSONObject3);
+                jSONObject.put("messages", jSONArray);
+                OutputStream outputStream = httpURLConnection.getOutputStream();
+                outputStream.write(jSONObject.toString().getBytes("UTF-8"));
+                outputStream.flush();
+                outputStream.close();
+                int responseCode = httpURLConnection.getResponseCode();
+                InputStream errorStream = (responseCode < 200 || responseCode >= 300) ? httpURLConnection.getErrorStream() : httpURLConnection.getInputStream();
+                if (responseCode >= 200 && responseCode < 300) {
+                    String sseOrJson = readSseOrJson(errorStream);
+                    if (sseOrJson != null && sseOrJson.trim().length() != 0) {
+                        String strTrim2 = sseOrJson.trim();
+                        if (httpURLConnection != null) {
+                            try {
+                                httpURLConnection.disconnect();
+                            } catch (Throwable th4) {
+                            }
+                        }
+                        return strTrim2;
+                    }
+                    lastError = "API 返回内容为空";
+                    if (httpURLConnection == null) {
+                        return null;
+                    }
+                    try {
+                        httpURLConnection.disconnect();
+                        return null;
+                    } catch (Throwable th5) {
+                        return null;
+                    }
+                }
+                String all = readAll(errorStream);
+                ModLog.w(TAG, " LLM HTTP " + responseCode + ": " + safeHead(all));
+                lastError = classifyHttpError(responseCode, all, translateConfig.model);
+                if (httpURLConnection == null) {
+                    return null;
+                }
                 try {
-                    conn.disconnect();
-                } catch (Throwable ignored) {
+                    httpURLConnection.disconnect();
+                    return null;
+                } catch (Throwable th6) {
+                    return null;
+                }
+            } catch (Throwable th7) {
+                ModLog.w(TAG, " LLM translate fail: " + th7);
+                lastError = classifyNetworkError(th7);
+                return null;
+            } finally {
+                if (httpURLConnection != null) {
+                    try {
+                        httpURLConnection.disconnect();
+                    } catch (Throwable th3) {
+                    }
                 }
             }
+        } catch (Throwable th8) {
+            ModLog.w(TAG, " LLM translate fail: " + th8);
+            lastError = classifyNetworkError(th8);
+            return null;
         }
     }
 
-    /** HTTP 报错分类：先看是不是模型名不对，再看是不是地址不对，其他一律算 API 错误。
-     * 测试按钮直接显示这里的结果，不再一律说“配置有误”。 */
-    private static String classifyHttpError(int code, String resp, String model) {
-        String body = resp != null ? resp.toLowerCase() : "";
-        // 模型名不对：OpenAI 兼容接口通常在 404/400 里写 model not found / does not exist
-        if (body.contains("model") && (body.contains("not found") || body.contains("does not exist")
-                || body.contains("unknown model") || body.contains("invalid model")
-                || body.contains("no such model"))) {
-            return "找不到模型 " + model + "：请检查模型名称是否写对";
+    private static String classifyHttpError(int i, String str, String str2) {
+        String lowerCase = str != null ? str.toLowerCase() : "";
+        if (lowerCase.contains("model") && (lowerCase.contains("not found") || lowerCase.contains("does not exist") || lowerCase.contains("unknown model") || lowerCase.contains("invalid model") || lowerCase.contains("no such model"))) {
+            return "找不到模型 " + str2 + "：请检查模型名称是否写对";
         }
-        if (code == 404) {
+        if (i == 404) {
             return "API 地址有误：接口返回 404，请检查 API 地址";
         }
-        if (code == 401 || code == 403) {
-            return "API 错误：HTTP " + code + "（密钥可能不对或无权限）";
+        if (i == 401 || i == 403) {
+            return "API 错误：HTTP " + i + "（密钥可能不对或无权限）";
         }
-        return "API 错误：HTTP " + code + "（" + safeHead(resp) + "）";
+        return "API 错误：HTTP " + i + "（" + safeHead(str) + "）";
     }
 
-    /** 网络异常分类：连接失败 / 地址有误 / 其他。 */
-    private static String classifyNetworkError(Throwable t) {
-        String msg = t.getMessage() != null ? t.getMessage() : "";
-        if (t instanceof java.net.UnknownHostException) {
-            return "API 地址有误：域名解析失败（" + msg + "）";
+    private static String classifyNetworkError(Throwable th) {
+        String message = th.getMessage() != null ? th.getMessage() : "";
+        if (th instanceof UnknownHostException) {
+            return "API 地址有误：域名解析失败（" + message + "）";
         }
-        if (t instanceof java.net.MalformedURLException) {
-            return "API 地址有误：地址格式不对（" + msg + "）";
+        if (th instanceof MalformedURLException) {
+            return "API 地址有误：地址格式不对（" + message + "）";
         }
-        if (t instanceof java.net.SocketTimeoutException) {
-            return "连接失败：连接超时（" + msg + "）";
+        if (th instanceof SocketTimeoutException) {
+            return "连接失败：连接超时（" + message + "）";
         }
-        if (t instanceof java.net.ConnectException) {
-            return "连接失败：服务器连不上（" + msg + "）";
+        if (th instanceof ConnectException) {
+            return "连接失败：服务器连不上（" + message + "）";
         }
-        if (t instanceof SecurityException) {
-            return "连接失败：没有联网权限（" + msg + "）";
+        if (th instanceof SecurityException) {
+            return "连接失败：没有联网权限（" + message + "）";
         }
-        if (t instanceof java.io.IOException) {
-            return "连接失败：" + msg;
+        if (th instanceof IOException) {
+            return "连接失败：" + message;
         }
-        return "网络请求失败：" + t;
+        return "网络请求失败：" + th;
     }
 
-    private static String readAll(InputStream is) throws Exception {
-        if (is == null) {
+    private static String readAll(InputStream inputStream) throws Exception {
+        if (inputStream == null) {
             return "";
         }
-        BufferedReader br = new BufferedReader(new InputStreamReader(is, "UTF-8"));
+        BufferedReader bufferedReader = new BufferedReader(new InputStreamReader(inputStream, "UTF-8"));
         StringBuilder sb = new StringBuilder();
-        String line;
-        while ((line = br.readLine()) != null) {
-            sb.append(line).append('\n');
+        while (true) {
+            String line = bufferedReader.readLine();
+            if (line != null) {
+                sb.append(line).append('\n');
+            } else {
+                bufferedReader.close();
+                return sb.toString();
+            }
         }
-        br.close();
+    }
+
+    private static String readSseOrJson(InputStream inputStream) throws Exception {
+        JSONObject jSONObjectOptJSONObject;
+        JSONObject jSONObjectOptJSONObject2;
+        String strOptString;
+        if (inputStream == null) {
+            return null;
+        }
+        BufferedReader bufferedReader = new BufferedReader(new InputStreamReader(inputStream, "UTF-8"));
+        StringBuilder sb = new StringBuilder();
+        StringBuilder sb2 = new StringBuilder();
+        boolean z = false;
+        while (true) {
+            String line = bufferedReader.readLine();
+            if (line == null) {
+                break;
+            }
+            sb2.append(line).append('\n');
+            if (line.startsWith("data:")) {
+                String strTrim = line.substring(5).trim();
+                if (strTrim.length() == 0) {
+                    continue;
+                } else {
+                    if ("[DONE]".equals(strTrim)) {
+                        z = true;
+                        break;
+                    }
+                    try {
+                        JSONArray jSONArrayOptJSONArray = new JSONObject(strTrim).optJSONArray("choices");
+                        if (jSONArrayOptJSONArray != null && jSONArrayOptJSONArray.length() != 0 && (jSONObjectOptJSONObject2 = jSONArrayOptJSONArray.optJSONObject(0).optJSONObject("delta")) != null && (strOptString = jSONObjectOptJSONObject2.optString("content", null)) != null) {
+                            sb.append(strOptString);
+                        }
+                    } catch (Throwable th) {
+                    }
+                    z = true;
+                }
+            }
+        }
+        bufferedReader.close();
+        if (!z) {
+            JSONArray jSONArrayOptJSONArray2 = new JSONObject(sb2.toString()).optJSONArray("choices");
+            if (jSONArrayOptJSONArray2 == null || jSONArrayOptJSONArray2.length() == 0 || (jSONObjectOptJSONObject = jSONArrayOptJSONArray2.optJSONObject(0).optJSONObject("message")) == null) {
+                return null;
+            }
+            return jSONObjectOptJSONObject.optString("content", null);
+        }
         return sb.toString();
     }
 
-    /** 日志里只留错误响应前 200 字，且绝不输出密钥。 */
-    private static String safeHead(String s) {
-        if (s == null) {
+    private static String safeHead(String str) {
+        if (str == null) {
             return "";
         }
-        return s.length() > 200 ? s.substring(0, 200) : s;
+        return str.length() > 200 ? str.substring(0, 200) : str;
     }
 }
