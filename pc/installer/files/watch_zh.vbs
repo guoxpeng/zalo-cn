@@ -6,21 +6,29 @@
 Option Explicit
 
 Dim shell, pyw, py, script, intervalMs, bootDelayMs
-Dim fso, here, logPath, runLog, q, runCmd
+Dim fso, here, workDir, logPath, runLog, q, runCmd
 
 Set fso = CreateObject("Scripting.FileSystemObject")
 here = fso.GetParentFolderName(WScript.ScriptFullName)
-script = fso.BuildPath(fso.BuildPath(here, "work"), "auto_patch.py")
-logPath = fso.BuildPath(fso.BuildPath(here, "work"), "watchdog.log")
+' 兼容两种放置位置：安装器把 watch_zh.vbs 放在 work\ 内，源码仓放在 work\ 上一级
+If fso.FileExists(fso.BuildPath(here, "auto_patch.py")) Then
+    script = fso.BuildPath(here, "auto_patch.py")
+    workDir = here
+Else
+    workDir = fso.BuildPath(here, "work")
+    script = fso.BuildPath(workDir, "auto_patch.py")
+End If
+logPath = fso.BuildPath(workDir, "watchdog.log")
 
-' 用 python.exe（带控制台）+ cmd 重定向把输出落盘：pythonw 没有 stdout，
-' 一旦 auto_patch.py 报错（新版本词库格式变化、fuse 失败等）会静默退出，
-' 之前在 watchdog.log 里只剩 tick、auto_patch.log 一片空白，无从排障。
+' 优先使用存在的绝对路径，否则退回 PATH 中的 python（兼容其他电脑）
 py = "C:\Users\laogu\AppData\Local\Programs\Python\Python313\python.exe"
 If Not fso.FileExists(py) Then
     py = "C:\Users\laogu\.workbuddy\binaries\python\versions\3.13.12\python.exe"
 End If
-runLog = fso.BuildPath(fso.BuildPath(here, "work"), "auto_patch_run.log")
+If Not fso.FileExists(py) Then
+    py = "python"
+End If
+runLog = fso.BuildPath(workDir, "auto_patch_run.log")
 
 intervalMs = 600000   ' 每 10 分钟检查一次
 bootDelayMs = 20000   ' 开机后先等 20 秒，避开系统启动高峰

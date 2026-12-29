@@ -16,14 +16,22 @@ DIST = os.environ.get("ZALOPC_DISTDIR") or os.path.join(HERE, "dist_v2")
 # Original install location. Auto-detect the newest installed Zalo version;
 # override explicitly with ZALOPC_INSTALL for other machines/versions.
 def detect_zhalo_resources():
-    root = r"C:/Users/laogu/AppData/Local/Programs/Zalo"
-    cands = [d for d in glob.glob(os.path.join(root, "Zalo-*"))
-             if os.path.isdir(os.path.join(d, "resources", "app.asar.unpacked"))]
+    roots = [
+        r"D:/Zalo",
+        os.path.expandvars(r"%LOCALAPPDATA%/Programs/Zalo"),
+        r"E:/Zalo",
+    ]
+    cands = []
+    for root in roots:
+        if not root:
+            continue
+        cands += [d for d in glob.glob(os.path.join(root, "Zalo-*"))
+                  if os.path.isdir(os.path.join(d, "resources", "app.asar.unpacked"))]
     def vkey(d):
         m = re.search(r"Zalo-(\d+)\.(\d+)\.(\d+)", os.path.basename(d))
         return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
     if not cands:
-        return os.path.join(root, "Zalo-26.9.10", "resources")
+        return os.path.join(os.path.expandvars(r"%LOCALAPPDATA%/Programs/Zalo"), "Zalo-26.12.20", "resources")
     return os.path.join(sorted(cands, key=vkey)[-1], "resources")
 
 ZALO_RES = os.environ.get("ZALOPC_INSTALL") or detect_zhalo_resources()

@@ -190,7 +190,16 @@ func findZaloRoot() string {
 			return r
 		}
 	}
-	// 正在运行的 Zalo.exe：wmic 取可执行路径
+	// 正在运行的 Zalo.exe：优先 PowerShell Get-Process（兼容 Win11 24H2+，不依赖已废弃的 wmic）
+	if out, err := exec.Command("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+		"(Get-Process -Name Zalo -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path -First 1)").Output(); err == nil {
+		p := strings.TrimSpace(string(out))
+		if p != "" {
+			if r := scanZaloRoot(filepath.Dir(filepath.Dir(p))); r != "" {
+				return r
+			}
+		}
+	}
 	out, err := exec.Command("wmic", "process", "where", "name='Zalo.exe'", "get", "ExecutablePath", "/value").Output()
 	if err == nil {
 		for _, line := range strings.Split(string(out), "\n") {
