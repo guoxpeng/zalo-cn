@@ -28,6 +28,7 @@ jobs:
           mkdir -p files/translate files/seed files/bing
           cp ../../work/auto_patch.py ../../work/01_parse.py ../../work/02_translate.py \
              ../../work/03_apply.py ../../work/04_pack.py ../../work/05_force_promo_zh.py \
+             ../../work/07_selftest.py ../../work/09_port_fast_recall_v10.py \
              ../../work/asar_patch_one.py ../../work/corpus.json ../../work/inline.json \
              ../../work/lang_en.json ../../work/lang_vi.json ../../work/overrides.json \
              ../../work/trans_cache.json ../../work/zh_dict.json ../../work/zh_text.json files/
@@ -53,15 +54,15 @@ jobs:
           path: pc/installer/Zalocn-PC-Installer.exe
           retention-days: 90
 
-      - name: Publish to Release (tag trigger or manual)
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+      - name: Publish to Release (pc-zh push, tag, or manual)
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: pc-installer-latest
           name: Zalocn PC Installer (latest)
           body: |
-            Windows 一键安装包：自动检测本机 Zalo，安装汉化 + 自动翻译（v1.0.23）。
+            Windows 一键安装包：适配 Zalo PC 26.12.20，内置汉化（6496/6496）+ 自动翻译（v1.0.25）+ 全事件驱动撤回追溯（fast-recall v10）。
             目标电脑需要已安装 Zalo、Python 3 和 Node.js（LTS）。
-            双击 exe 按提示操作；支持开机守护，Zalo 更新后自动重打。
+            双击 exe 按提示操作；支持开机守护，Zalo 更新后自动重打并自动校验。
           files: pc/installer/Zalocn-PC-Installer.exe
           generate_release_notes: false
