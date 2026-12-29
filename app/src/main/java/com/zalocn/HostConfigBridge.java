@@ -13,7 +13,7 @@ import java.util.Map;
 
 /* JADX INFO: loaded from: classes2.dex */
 final class HostConfigBridge {
-    private static final long CACHE_MS = 3000;
+    private static final long CACHE_MS = 30000;
     private static volatile boolean refreshing = false;
     private static volatile boolean bridgeFailLogged = false;
     private static volatile boolean providerTried = false;

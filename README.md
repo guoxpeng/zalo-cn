@@ -4,7 +4,7 @@
 
 [![Build APK](https://github.com/guoxpeng/zalo-cn/actions/workflows/build.yml/badge.svg)](https://github.com/guoxpeng/zalo-cn/actions/workflows/build.yml)
 
-**当前版本：v3.0.40**（完整变更见 [RELEASE_NOTES_v3.0.40.md](RELEASE_NOTES_v3.0.40.md)）
+**当前版本：v3.0.45**（完整变更见 [RELEASE_NOTES_v3.0.45.md](RELEASE_NOTES_v3.0.45.md)）
 
 > ⚠️ **Zalo 26.12.02.r1 适配与架构说明**：已适配最新 Zalo `26.12.02.r1`（消息类 `j84`、布局上下文 `w64`、静态工厂 `d0,s5`）。源码已重构为分层单 DEX 架构（`com.translationcore` 共享核心 + `com.translationandroid` 网络/IPC/桥接客户端 + `com.zalocn.controller` 控制器）。
 

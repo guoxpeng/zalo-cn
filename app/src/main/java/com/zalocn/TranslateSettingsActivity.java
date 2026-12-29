@@ -390,7 +390,9 @@ public class TranslateSettingsActivity extends Activity {
         refreshEngineFields();
         refreshProfileButtons();
         saveQuietly();
-        Toast.makeText(this, "已切换到“" + this.profiles.get(i).name + "”", 0).show();
+        ModelProfile picked = this.profiles.get(i);
+        com.translationandroid.provider.IflytekProviderClient.ensureHostIfSelected(this, picked.engine, picked.baseUrl);
+        Toast.makeText(this, "已切换到“" + picked.name + "”", 0).show();
     }
 
     private ArrayAdapter<String> dropdownAdapter(String[] strArr) {

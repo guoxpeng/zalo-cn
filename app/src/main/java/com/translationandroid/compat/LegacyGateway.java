@@ -271,7 +271,7 @@ public final class LegacyGateway {
       String to,
       com.translationcore.port.AttemptContext attempt) throws Exception {
     if ("iflytek".equals(engine)) {
-      return IflytekProviderClient.translate(NETWORK.context(), endpoint, text, from, to, attempt);
+      return IflytekProviderClient.translate(NETWORK.context(), endpoint, text, from, to, attempt, true);
     }
     if ("bing".equals(engine) || "mymemory".equals(engine) || "google".equals(engine) || "google2".equals(engine)) {
       return FreeProviderClient.translate(engine, text, from, to, attempt);

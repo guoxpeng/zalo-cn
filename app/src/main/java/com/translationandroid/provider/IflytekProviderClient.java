@@ -30,8 +30,8 @@ public final class IflytekProviderClient {
 
   private static final java.util.ArrayDeque<PooledConn> IDLE_POOL = new java.util.ArrayDeque<>();
   private static final int MAX_IDLE_CONNS = 4;
-  private static final long IDLE_MAX_MS = 25000L;
-  private static final int ACK_TIMEOUT_MS = 250;
+  private static final long IDLE_MAX_MS = 20000L;
+  private static final int ACK_TIMEOUT_MS = 1200;
   private static volatile long lastLaunchAt = 0L;
 
   private static final class PooledConn {
@@ -134,8 +134,51 @@ public final class IflytekProviderClient {
     }
   }
 
+  /**
+   * Only when the user explicitly selects engine="iflytek", probe the local bridge once
+   * on a background thread and launch com.iflytek.translateapp if it is not running.
+   * Any other engine is a strict no-op (never opens iFlytek).
+   */
+  public static void ensureHostIfSelected(Context ctx, String engine, String endpoint) {
+    if (ctx == null || !"iflytek".equals(engine)) {
+      return;
+    }
+    final Context app = ctx.getApplicationContext() == null ? ctx : ctx.getApplicationContext();
+    final String ep = endpoint;
+    Thread t = new Thread(new Runnable() {
+      @Override
+      public void run() {
+        Socket sock = null;
+        try {
+          String[] target = parseEndpoint(ep);
+          sock = new Socket();
+          sock.connect(new InetSocketAddress(target[0], Integer.parseInt(target[1])), 300);
+          // Already listening; do not open or steal focus.
+        } catch (java.net.ConnectException refused) {
+          long now = System.currentTimeMillis();
+          if (lastLaunchAt == 0L || now - lastLaunchAt > 60000L) {
+            lastLaunchAt = now;
+            launchHost(app);
+          }
+        } catch (Throwable ignored) {
+          // Non-refusal error: never force-open the host app.
+        } finally {
+          closeQuiet(sock);
+        }
+      }
+    }, "iflytek-ensure-host");
+    t.setDaemon(true);
+    t.start();
+  }
+
   /** Blocking translation call; intended to run on a translation worker thread. */
   public static String translate(Context ctx, String endpoint, String text, String from, String to, AttemptContext attempt)
+      throws Exception {
+    return translate(ctx, endpoint, text, from, to, attempt, true);
+  }
+
+  /** Blocking translation call with explicit allowLaunch gate (true only when user selected iflytek). */
+  public static String translate(Context ctx, String endpoint, String text, String from, String to, AttemptContext attempt, boolean allowLaunch)
       throws Exception {
     attempt.check();
     if (ctx == null || text == null || text.trim().isEmpty()) {
@@ -176,10 +219,11 @@ public final class IflytekProviderClient {
         }
         break;
       } catch (java.net.ConnectException e) {
-        // 重启后讯飞进程未运行（无开机自启），300MB Flutter 冷启动约 2~4s，放宽等待窗口避免误判失败。
-        if (!launchedOnConnect || System.currentTimeMillis() - lastLaunchAt > 30000L) {
+        // 仅在当前明确选中讯飞翻译（allowLaunch=true）且连接被拒绝时才唤起一次宿主（60s 冷却）。
+        long now = System.currentTimeMillis();
+        if (allowLaunch && !launchedOnConnect && (lastLaunchAt == 0L || now - lastLaunchAt > 60000L)) {
           launchedOnConnect = true;
-          lastLaunchAt = System.currentTimeMillis();
+          lastLaunchAt = now;
           launchHost(app);
         }
         connectRetries++;
@@ -191,12 +235,10 @@ public final class IflytekProviderClient {
         }
       } catch (java.net.SocketTimeoutException e) {
         everConnected = true;
-        // 若 250ms ACK 超时，说明宿主被冻结或节流；唤起宿主重试一次。
+        // 已成功连上 TCP 说明宿主进程存活，绝不拉起 Activity 抢焦点/弹窗；最多静默重试一次。
         if (tries == 0) {
-          lastLaunchAt = System.currentTimeMillis();
-          launchHost(app);
-          attempt.event("iflytek_frozen_retry");
-          try { Thread.sleep(200L); } catch (InterruptedException ie) {
+          attempt.event("iflytek_ack_retry");
+          try { Thread.sleep(120L); } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
             throw new AttemptFailure("cancelled", true);
           }

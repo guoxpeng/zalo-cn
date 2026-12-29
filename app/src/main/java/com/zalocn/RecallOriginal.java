@@ -21,9 +21,11 @@ import java.io.File;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
@@ -41,11 +43,7 @@ final class RecallOriginal {
     private static int originalColor = -3917;
     private static volatile Boolean enabled = null;
     private static final Map<String, String> ORIGINAL_BY_KEY = new ConcurrentHashMap();
-    private static final Map<Object, Integer> ROW_SEQ = new ConcurrentHashMap();
-    private static final Map<String, String> CLI_BY_SEQ = new ConcurrentHashMap();
-    private static final Map<String, Integer> STATUS_BY_SEQ = new ConcurrentHashMap();
-    private static final Map<String, Object> WAITING_PREV = new ConcurrentHashMap();
-    private static final Map<String, Integer> TYPE_BY_SEQ = new ConcurrentHashMap();
+    private static final Map<Object, Integer> ROW_SEQ = Collections.synchronizedMap(new WeakHashMap<Object, Integer>());
     private static final Map<String, WeakReference<View>> WAITING_ARCHIVE = new ConcurrentHashMap();
     private static final Map<String, Long> MISSING_UNTIL = new ConcurrentHashMap();
     private static final Set<String> IN_FLIGHT_ARCHIVE = ConcurrentHashMap.newKeySet();
@@ -368,26 +366,11 @@ final class RecallOriginal {
             if (ORIGINAL_BY_KEY.size() > CACHE_LIMIT) {
                 ORIGINAL_BY_KEY.clear();
             }
-            if (CLI_BY_SEQ.size() > CACHE_LIMIT) {
-                CLI_BY_SEQ.clear();
-            }
-            if (TYPE_BY_SEQ.size() > CACHE_LIMIT) {
-                TYPE_BY_SEQ.clear();
-            }
-            if (STATUS_BY_SEQ.size() > CACHE_LIMIT) {
-                STATUS_BY_SEQ.clear();
-            }
-            if (WAITING_PREV.size() > 200) {
-                WAITING_PREV.clear();
-            }
             if (WAITING_ARCHIVE.size() > 200) {
                 WAITING_ARCHIVE.clear();
             }
             if (MISSING_UNTIL.size() > CACHE_LIMIT) {
                 MISSING_UNTIL.clear();
-            }
-            if (ROW_SEQ.size() > CACHE_LIMIT) {
-                ROW_SEQ.clear();
             }
         } catch (Throwable th) {
         }
@@ -430,11 +413,7 @@ final class RecallOriginal {
     }
 
     private static int statusOfSeq(String str, int i) {
-        Integer num;
-        if (str == null || i <= 0 || (num = STATUS_BY_SEQ.get(str + "#" + i)) == null) {
-            return -1;
-        }
-        return num.intValue();
+        return -1;
     }
 
     static void onMessageArrived(Object obj, String str) {
@@ -465,15 +444,6 @@ final class RecallOriginal {
                 String str3 = tid + "|" + cli;
                 putOriginal(str3, str2);
                 MISSING_UNTIL.remove(str3);
-                try {
-                    int iSeqOf = seqOf(obj);
-                    if (iSeqOf > 0) {
-                        CLI_BY_SEQ.put(tid + "#" + iSeqOf, cli);
-                        TYPE_BY_SEQ.put(tid + "#" + iSeqOf, Integer.valueOf(intOf(getField(obj, "p"))));
-                        STATUS_BY_SEQ.put(tid + "#" + iSeqOf, Integer.valueOf(intOf(getField(obj, "s"))));
-                    }
-                } catch (Throwable th) {
-                }
                 Log.d(TAG, "archived on arrival(" + str + "): key=" + str3 + " len=" + str2.length());
                 archiveToModule(str3, str2, obj);
             }
@@ -508,57 +478,15 @@ final class RecallOriginal {
     }
 
     static void rememberCli(Object obj) {
-        String strOriginalKeyOf;
-        if (obj == null) {
-            return;
-        }
-        try {
-            int iIntOf = intOf(getField(obj, "e"));
-            if (iIntOf <= 0) {
-                return;
-            }
-            Object field = getField(obj, "b");
-            Object field2 = getField(field, "a");
-            Object field3 = getField(field, "c");
-            if (field2 != null && field3 != null) {
-                String str = String.valueOf(field3) + "#" + iIntOf;
-                trimCaches();
-                CLI_BY_SEQ.put(str, String.valueOf(field2));
-                TYPE_BY_SEQ.put(str, Integer.valueOf(intOf(getField(obj, "p"))));
-                STATUS_BY_SEQ.put(str, Integer.valueOf(intOf(getField(obj, "s"))));
-                Object objRemove = WAITING_PREV.remove(str);
-                if (objRemove instanceof View) {
-                    try {
-                        Object field4 = getField(objRemove, "i");
-                        if (field4 != null && isRecalledPrompt(field4) && (strOriginalKeyOf = originalKeyOf(field4)) != null && strOriginalKeyOf.length() > 0) {
-                            String original = getOriginal(strOriginalKeyOf);
-                            if (original != null) {
-                                applyRestored(strOriginalKeyOf, original);
-                            } else {
-                                requestOriginal(objRemove, strOriginalKeyOf);
-                            }
-                        }
-                    } catch (Throwable th) {
-                    }
-                }
-            }
-        } catch (Throwable th2) {
-        }
+        // No-op: recalls are now matched strictly by their own CliMsgId (in-place update).
     }
 
     private static int typeOfSeq(String str, int i) {
-        Integer num;
-        if (str == null || i <= 0 || (num = TYPE_BY_SEQ.get(str + "#" + i)) == null) {
-            return -1;
-        }
-        return num.intValue();
+        return -1;
     }
 
     private static String cliOfSeq(String str, int i) {
-        if (str == null || i <= 0) {
-            return null;
-        }
-        return CLI_BY_SEQ.get(str + "#" + i);
+        return null;
     }
 
     static String recalledMessageKey(Object obj) {
@@ -1340,17 +1268,9 @@ final class RecallOriginal {
                 original = originalTextOf(field);
             }
             if (original == null) {
-                original = readOriginalBySeq(threadIdOf(field), seqOf(field));
-            }
-            if (original == null) {
                 original = readOriginalFromZaloDb(threadIdOf(field), cliOf(field));
             }
             if (original == null) {
-                Object field2 = getField(getField(field, "b"), "c");
-                int iIntOf = intOf(getField(field, "e"));
-                if (field2 != null && iIntOf > 1) {
-                    WAITING_PREV.put(String.valueOf(field2) + "#" + (iIntOf - 1), obj);
-                }
                 askArchive(obj, field, strOriginalKeyOf);
                 return;
             }

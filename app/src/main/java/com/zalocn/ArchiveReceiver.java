@@ -85,7 +85,7 @@ public class ArchiveReceiver extends BroadcastReceiver {
                             } else {
                                 intent2.setPackage(ArchiveReceiver.HOST_PKG);
                             }
-                            context.sendBroadcast(intent2);
+                            SecureConfigIpc.sendBroadcastWithIdentity(context, intent2);
                             Log.i(ArchiveReceiver.TAG, "restore reply: key=" + stringExtra + " len=" + byKey.length());
                         }
                     } catch (Throwable th) {

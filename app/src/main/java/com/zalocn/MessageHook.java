@@ -56,6 +56,7 @@ public class MessageHook {
     static final int MENU_SHOW_ORIGINAL = 2114977793;
     static final int MENU_SHOW_TRANSLATED = 2114977794;
     private static final long PERIODIC_SCAN_MS = 600;
+    private static final java.util.concurrent.atomic.AtomicBoolean idleScanPending = new java.util.concurrent.atomic.AtomicBoolean(false);
     private static final long SCROLL_IDLE_TIMEOUT_MS = 1200;
     static final String TAG = "[ZALO-ZH]";
     private static volatile Class<?> clsChatInputBar;
@@ -93,6 +94,22 @@ public class MessageHook {
     private static final Map<String, Integer> failRetries = Collections.synchronizedMap(new HashMap());
     private static final ExecutorService TRANSLATE_POOL = Executors.newFixedThreadPool(6);
     private static final ExecutorService MANUAL_POOL = Executors.newFixedThreadPool(2);
+    private static final ExecutorService ARCHIVE_POOL = createArchivePool();
+
+    private static ExecutorService createArchivePool() {
+        java.util.concurrent.ThreadPoolExecutor pool = new java.util.concurrent.ThreadPoolExecutor(
+                0, 1, 30L, java.util.concurrent.TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<Runnable>(256),
+                new java.util.concurrent.ThreadFactory() {
+                    @Override public Thread newThread(Runnable r) {
+                        Thread t = new Thread(r, "zalocn-host-archive");
+                        t.setDaemon(true);
+                        return t;
+                    }
+                },
+                new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
+        return pool;
+    }
     private static final Map<Object, Boolean> translateBtnDone = Collections.synchronizedMap(new WeakHashMap());
     private static final Set<Integer> translatingInputs = Collections.synchronizedSet(new HashSet());
     private static final Map<View, RowInfo> rowByView = Collections.synchronizedMap(new WeakHashMap());
@@ -136,7 +153,8 @@ public class MessageHook {
         } catch (Throwable th3) {
             XposedBridge.log("[ZALO-ZH] installTranslateButton fail: " + th3);
         }
-        startPeriodicScan();
+        // Event-driven: no continuous background polling loop.
+        // Idle scans are triggered by row bind, scroll stop, and translation completion.
     }
 
     private static void installRowHook(XC_LoadPackage.LoadPackageParam loadPackageParam) throws Throwable {
@@ -316,19 +334,7 @@ public class MessageHook {
                 }
             });
             XposedBridge.log("[ZALO-ZH] ChatRowUndo.B2 hook installed");
-            try {
-                new Thread(new Runnable() { // from class: com.zalocn.MessageHook.10
-                    @Override // java.lang.Runnable
-                    public void run() {
-                        try {
-                            Thread.sleep(2500L);
-                            RecallOriginal.selfCheck();
-                        } catch (Throwable th8) {
-                        }
-                    }
-                }).start();
-            } catch (Throwable th8) {
-            }
+            // Startup selfCheck (scans all thread SQLite DBs) disabled by default to save startup I/O and battery.
         } catch (Throwable th9) {
             XposedBridge.log("[ZALO-ZH] ChatRowUndo.B2 hook fail: " + th9);
         }
@@ -458,6 +464,7 @@ public class MessageHook {
         lastTextRowRef = new WeakReference<>((View) obj);
         // Keep the current list even when this bind is already translated or config is warming.
         ensureScrollListener((View) obj);
+        startPeriodicScan();
         TranslateConfig translateConfigLoadForHookFresh = TranslateConfig.loadForHookFresh();
         if (!translateConfigLoadForHookFresh.enabled) {
             return;
@@ -909,10 +916,15 @@ public class MessageHook {
 
     /* JADX INFO: Access modifiers changed from: private */
     public static void startPeriodicScan() {
+        // One-shot debounced scan (no infinite rescheduling when idle or backgrounded).
+        if (!idleScanPending.compareAndSet(false, true)) {
+            return;
+        }
         try {
             mainHandler().postDelayed(new Runnable() { // from class: com.zalocn.MessageHook.17
                 @Override // java.lang.Runnable
                 public void run() {
+                    idleScanPending.set(false);
                     TranslateConfig translateConfigLoadForHookFresh;
                     try {
                         Object obj = MessageHook.lastRvRef == null ? null : MessageHook.lastRvRef.get();
@@ -925,10 +937,10 @@ public class MessageHook {
                         }
                     } catch (Throwable th) {
                     }
-                    MessageHook.startPeriodicScan();
                 }
             }, PERIODIC_SCAN_MS);
         } catch (Throwable th) {
+            idleScanPending.set(false);
         }
     }
 
@@ -1416,27 +1428,33 @@ public class MessageHook {
                 if (context == null) {
                     return;
                 }
-                String strResolveThreadName = resolveThreadName(context, str2);
-                Intent intent = new Intent(ArchiveReceiver.ACTION_ARCHIVE_MSG);
-                intent.setClassName("com.zalocn", "com.zalocn.ArchiveReceiver");
-                if (str2 == null) {
-                    str2 = "";
-                }
-                intent.putExtra("threadId", str2);
-                if (strResolveThreadName == null) {
-                    strResolveThreadName = "";
-                }
-                intent.putExtra("threadName", strResolveThreadName);
-                if (str3 == null) {
-                    str3 = "";
-                }
-                intent.putExtra("sender", str3);
-                intent.putExtra("msgId", strMessageKey);
-                intent.putExtra("content", str);
-                intent.putExtra("timestamp", System.currentTimeMillis());
-                intent.putExtra("seq", RecallOriginal.seqOf(obj2));
-                intent.putExtra("cliMsgId", RecallOriginal.cliMsgIdOf(obj2));
-                com.translationandroid.ipc.SecureConfigIpc.sendBroadcastWithIdentity(context, intent);
+                final Context appCtx = context.getApplicationContext() == null ? context : context.getApplicationContext();
+                final String threadId = str2 == null ? "" : str2;
+                final String sender = str3 == null ? "" : str3;
+                final String msgKey = strMessageKey;
+                final String content = str;
+                final int seq = RecallOriginal.seqOf(obj2);
+                final String cliId = RecallOriginal.cliMsgIdOf(obj2);
+                final long ts = System.currentTimeMillis();
+                ARCHIVE_POOL.execute(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            String threadName = resolveThreadName(appCtx, threadId);
+                            Intent intent = new Intent(ArchiveReceiver.ACTION_ARCHIVE_MSG);
+                            intent.setClassName("com.zalocn", "com.zalocn.ArchiveReceiver");
+                            intent.putExtra("threadId", threadId);
+                            intent.putExtra("threadName", threadName == null ? "" : threadName);
+                            intent.putExtra("sender", sender);
+                            intent.putExtra("msgId", msgKey);
+                            intent.putExtra("content", content);
+                            intent.putExtra("timestamp", ts);
+                            intent.putExtra("seq", seq);
+                            intent.putExtra("cliMsgId", cliId);
+                            com.translationandroid.ipc.SecureConfigIpc.sendBroadcastWithIdentity(appCtx, intent);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
             }
         } catch (Throwable th2) {
         }
